@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<package format="1" xmlns="https://wiki.freecad.org/Package_Metadata">
+    <name>LaserLap</name>
+    <description>Double-layer interlocking panel generator for laser cutting. Takes multiple flat 3D bodies, detects overlaps, and generates staggered multi-layer panels with puzzle-piece joints, bricklaying corners, through T-joints, halving cross-laps, alignment pegs, kerf compensation, and engraved labels. Exports to DXF/SVG.</description>
+    <version>0.1.0</version>
+    <maintainer email="david@example.com">David</maintainer>
+    <license file="LICENSE">LGPL-2.1-or-later</license>
+    <url type="repository" branch="main">https://github.com/david/LaserLap</url>
+    <icon>Resources/icons/LaserLapWorkbench.svg</icon>
+
+    <content>
+        <workbench>
+            <name>LaserLap</name>
+            <subdirectory>./</subdirectory>
+        </workbench>
+    </content>
+
+    <depend>FreeCAD</depend>
+</package>

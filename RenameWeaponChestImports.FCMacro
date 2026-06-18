@@ -1,0 +1,110 @@
+import FreeCAD
+
+
+def bb_center_x(obj):
+    bb = obj.Shape.BoundBox
+    return (bb.XMin + bb.XMax) * 0.5
+
+
+doc = FreeCAD.ActiveDocument
+if doc is None:
+    raise RuntimeError("No active document. Open your imported SCAD first.")
+
+# OpenSCAD import typically creates Part::Box objects for cube() calls.
+parts = [o for o in doc.Objects if getattr(o, "TypeId", "") == "Part::Box"]
+if not parts:
+    raise RuntimeError("No Part::Box objects found to rename.")
+
+# Estimate wall thickness from the thinnest dimension seen.
+thickness = min(
+    min(o.Shape.BoundBox.XLength, o.Shape.BoundBox.YLength, o.Shape.BoundBox.ZLength)
+    for o in parts
+)
+tol = max(0.25, thickness * 0.08)
+
+x_min = min(o.Shape.BoundBox.XMin for o in parts)
+x_max = max(o.Shape.BoundBox.XMax for o in parts)
+y_min = min(o.Shape.BoundBox.YMin for o in parts)
+y_max = max(o.Shape.BoundBox.YMax for o in parts)
+z_min = min(o.Shape.BoundBox.ZMin for o in parts)
+z_max = max(o.Shape.BoundBox.ZMax for o in parts)
+
+body_dividers = []
+lid_dividers = []
+renamed = []
+
+for o in parts:
+    bb = o.Shape.BoundBox
+    x_len = bb.XLength
+    y_len = bb.YLength
+    z_len = bb.ZLength
+
+    # Plates (top/bottom/lid blank): thin in Z, broad in X/Y
+    if z_len <= thickness + tol and x_len > 3 * thickness and y_len > 3 * thickness:
+        if bb.ZMin <= z_min + tol:
+            o.Label = "BodyBottom"
+        elif bb.ZMax >= z_max - tol:
+            o.Label = "LidTop"
+        elif bb.XMin > x_max + tol or bb.XMax < x_min - tol:
+            o.Label = "LidBlank"
+        else:
+            o.Label = "Plate"
+        renamed.append(o)
+        continue
+
+    # Side walls / dividers
+    is_x_wall = x_len <= thickness + tol and z_len > 2 * thickness
+    is_y_wall = y_len <= thickness + tol and z_len > 2 * thickness
+
+    level = "Body" if bb.ZMin <= z_min + tol else ("Lid" if bb.ZMax >= z_max - tol else "Mid")
+
+    if is_x_wall:
+        full_y = (bb.YMin <= y_min + tol) and (bb.YMax >= y_max - tol)
+        if full_y and bb.XMin <= x_min + tol:
+            o.Label = f"{level}Left"
+            renamed.append(o)
+        elif full_y and bb.XMax >= x_max - tol:
+            o.Label = f"{level}Right"
+            renamed.append(o)
+        elif full_y and level == "Body":
+            body_dividers.append(o)
+        elif full_y and level == "Lid":
+            lid_dividers.append(o)
+        else:
+            o.Label = f"{level}XWall"
+            renamed.append(o)
+        continue
+
+    if is_y_wall:
+        full_x = (bb.XMin <= x_min + tol) and (bb.XMax >= x_max - tol)
+        if full_x and bb.YMin <= y_min + tol:
+            o.Label = f"{level}Front"
+            renamed.append(o)
+        elif full_x and bb.YMax >= y_max - tol:
+            o.Label = f"{level}Back"
+            renamed.append(o)
+        else:
+            o.Label = f"{level}YWall"
+            renamed.append(o)
+        continue
+
+    o.Label = "Unclassified"
+    renamed.append(o)
+
+# Name dividers from left to right
+for i, o in enumerate(sorted(body_dividers, key=bb_center_x), start=1):
+    o.Label = f"BodyDiv{i}"
+    renamed.append(o)
+
+for i, o in enumerate(sorted(lid_dividers, key=bb_center_x), start=1):
+    o.Label = f"LidDiv{i}"
+    renamed.append(o)
+
+# Optional: de-emphasize importer-created helper group nodes.
+for o in doc.Objects:
+    if getattr(o, "TypeId", "") == "Part::MultiFuse" and o.Label == "Group":
+        o.Label = "SCADGroupIgnore"
+
+doc.recompute()
+print(f"Renamed {len(renamed)} objects. Thickness guess: {thickness:.3f} mm")
+

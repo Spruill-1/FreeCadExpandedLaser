@@ -366,8 +366,8 @@ class TestBricklayingLayerCounts:
             assert layers[0].face.Area > 0
             assert len(layers[0].modifications) > 0
 
-    def test_three_layer_pillar_has_inner_and_outer_envelopes(self, fresh_doc):
-        """9mm walls should yield 3 layers with one inset inner layer."""
+    def test_three_layer_pillar_has_progressive_insets(self, fresh_doc):
+        """9mm walls should yield progressive 3-layer insets (0, 3, 6mm)."""
         A, B, C, D = make_pillar(fresh_doc, side=50, wall_thickness=9,
                                   height=400)
         mt = 3.0
@@ -393,11 +393,11 @@ class TestBricklayingLayerCounts:
                 bb = lo.face.BoundBox
                 short_dims.append(min(bb.XLength, bb.YLength))
 
-            # One inset layer and two outer-envelope layers.
+            # Progressive inset by layer depth: 50 -> 44 -> 38 (3 mm per side).
             short_dims.sort(reverse=True)
             assert abs(short_dims[0] - 50.0) < 0.35
-            assert abs(short_dims[1] - 50.0) < 0.35
-            assert abs(short_dims[2] - 44.0) < 0.5
+            assert abs(short_dims[1] - 44.0) < 0.5
+            assert abs(short_dims[2] - 38.0) < 0.6
 
     def test_mixed_two_to_three_layer_l_joint(self, fresh_doc):
         """A 6mm wall joined to a 9mm wall should generate 2 and 3 layers."""

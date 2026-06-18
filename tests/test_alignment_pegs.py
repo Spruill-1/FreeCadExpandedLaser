@@ -26,14 +26,16 @@ class TestPegParams:
         assert p.peg_width == 3.0
         assert p.peg_length == 3.0  # square cross-section = material_thickness
         assert p.edge_inset == 20.0  # max(5 * 3, 20)
+        assert p.depth_offset == 0.25
 
     def test_resolve_keeps_explicit(self):
         """Explicitly set values should not be overwritten."""
-        p = PegParams(peg_width=5, peg_length=12, edge_inset=10)
+        p = PegParams(peg_width=5, peg_length=12, edge_inset=10, depth_offset=0.4)
         p.resolve(3.0)
         assert p.peg_width == 5
         assert p.peg_length == 12
         assert p.edge_inset == 10
+        assert p.depth_offset == 0.4
 
 
 class TestComputePegPositions:
@@ -152,7 +154,7 @@ class TestGeneratePegPieces:
 
         assert len(pieces) == 1
         assert pieces[0].width == 3.0
-        assert pieces[0].length == 6.0
+        assert pieces[0].length == pytest.approx(5.75)
         assert pieces[0].height == 6.0  # 2 layers * 3mm
 
     def test_peg_label_format(self):
@@ -162,7 +164,16 @@ class TestGeneratePegPieces:
         holes = [PegHole(center=FreeCAD.Vector(50, 50, 0), width=3.2, length=6.2)]
         pieces = generate_peg_pieces(holes, params, layer_count=2, material_thickness=3.0)
 
-        assert "3x6mm" in pieces[0].label
+        assert "3x5.75mm" in pieces[0].label
+
+    def test_peg_depth_offset_override(self):
+        """Explicit depth offset should shorten peg length accordingly."""
+        params = PegParams(depth_offset=1.5)
+        params.resolve(3.0)
+        holes = [PegHole(center=FreeCAD.Vector(50, 50, 0), width=3.2, length=6.2)]
+        pieces = generate_peg_pieces(holes, params, layer_count=2, material_thickness=3.0)
+
+        assert pieces[0].length == pytest.approx(4.5)
 
     def test_peg_has_face(self):
         """Each peg piece should have a valid Part.Face."""

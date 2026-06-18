@@ -80,6 +80,46 @@ class TestComputeSplits:
             else:
                 assert 0 < s.position < 400
 
+    def test_split_density_increases_split_count(self):
+        """Higher split density should yield more split lines."""
+        env = CuttingEnvelope(width=300, height=300, margin=5)
+        base = compute_splits(600, 200, env, split_density=1.0)
+        dense = compute_splits(600, 200, env, split_density=1.6)
+        base_x = [s for s in base if s.axis == "x"]
+        dense_x = [s for s in dense if s.axis == "x"]
+        assert len(dense_x) > len(base_x)
+
+    def test_split_density_scales_total_grid_not_per_axis_squared(self):
+        """Density should scale total grid size without axis-by-axis blow-up."""
+        env = CuttingEnvelope(width=300, height=300, margin=5)
+        density = 1.35
+        base = compute_splits(
+            900, 450, env,
+            layer_count=3,
+            joint_allowance=2.0,
+            split_density=1.0,
+        )
+        dense = compute_splits(
+            900, 450, env,
+            layer_count=3,
+            joint_allowance=2.0,
+            split_density=density,
+        )
+
+        def _grid_piece_count(splits):
+            x = 1 + len([s for s in splits if s.axis == "x"])
+            y = 1 + len([s for s in splits if s.axis == "y"])
+            return x * y
+
+        base_count = _grid_piece_count(base)
+        dense_count = _grid_piece_count(dense)
+        target = math.ceil(base_count * density)
+
+        assert dense_count >= target
+        # Allow moderate overshoot due integer piece counts while still
+        # preventing density^2 escalation.
+        assert dense_count <= math.ceil(target * 1.25)
+
 
 class TestSplitPanelFace:
     """Tests for split_panel_face()."""

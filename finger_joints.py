@@ -29,9 +29,50 @@ import Part
 from joint_generator import JointParams
 
 
+_KNOB_OVERLAP = 0.1  # mm of inward overlap to guarantee fuse connectivity
+
+
 def _scale(vec, factor):
     """Return a new vector = vec * factor."""
     return FreeCAD.Vector(vec.x * factor, vec.y * factor, vec.z * factor)
+
+
+def _thin_tab_guard_settings(params):
+    """Return (enabled, min_width_mm) for thin-tab suppression."""
+    enabled = bool(
+        getattr(
+            params,
+            "prevent_thin_tabs",
+            getattr(params, "PreventThinTabs", False),
+        )
+    )
+    try:
+        min_width = float(
+            getattr(
+                params,
+                "min_tab_width",
+                getattr(params, "MinTabFeatureWidth", 0.0),
+            )
+        )
+    except Exception:
+        min_width = 0.0
+    return enabled and min_width > 1e-6, max(0.0, min_width)
+
+
+def _shape_overlap_area(shape_a, shape_b):
+    """Return overlapping area between two planar shapes."""
+    try:
+        overlap = shape_a.common(shape_b)
+    except Exception:
+        return 0.0
+
+    try:
+        overlap_faces = list(getattr(overlap, "Faces", []) or [])
+        if overlap_faces:
+            return sum(float(face.Area) for face in overlap_faces)
+        return float(getattr(overlap, "Area", 0.0) or 0.0)
+    except Exception:
+        return 0.0
 
 
 def compute_finger_positions(edge_length, params=None):
@@ -61,6 +102,14 @@ def compute_finger_positions(edge_length, params=None):
     else:
         margin = edge_margin
 
+    thin_guard_enabled, min_tab_width = _thin_tab_guard_settings(params)
+    if thin_guard_enabled and usable > 1e-9:
+        max_fingers = int(usable // (2.0 * min_tab_width))
+        if max_fingers <= 0:
+            return []
+        if num_fingers > max_fingers:
+            num_fingers = max(1, max_fingers)
+
     pair_width = usable / num_fingers
     finger_width = pair_width * 0.5
 
@@ -68,6 +117,8 @@ def compute_finger_positions(edge_length, params=None):
     for i in range(num_fingers):
         t_start = margin + i * pair_width
         t_end = t_start + finger_width
+        if thin_guard_enabled and (t_end - t_start) + 1e-9 < min_tab_width:
+            continue
         positions.append((t_start, t_end))
     return positions
 
@@ -155,25 +206,18 @@ def generate_finger_rects(edge_start, edge_end, params=None, flip_perp=False,
     knob_rects = []
     socket_rects = []
 
-    # Small overlap so knob rects extend slightly inside the panel face.
-    # Without this, fuse() creates a Compound of disconnected co-planar
-    # faces (the knob rect touches the edge but doesn't geometrically
-    # overlap the main face).  The overlap guarantees a proper boolean
-    # union that yields a single connected face.
-    knob_overlap = 0.1  # mm
-
     for t_start, t_end in finger_positions:
         # Knob rectangle — starts slightly inside the face (-overlap)
         # so the fuse creates a connected shape.  Net protrusion above
         # the edge is still finger_height.
         p1 = edge_start.add(_scale(edge_dir, t_start)).add(
-            _scale(perp_dir, -knob_overlap)
+            _scale(perp_dir, -_KNOB_OVERLAP)
         )
         p2 = edge_start.add(_scale(edge_dir, t_end)).add(
-            _scale(perp_dir, -knob_overlap)
+            _scale(perp_dir, -_KNOB_OVERLAP)
         )
-        p3 = p2.add(_scale(perp_dir, finger_height + knob_overlap))
-        p4 = p1.add(_scale(perp_dir, finger_height + knob_overlap))
+        p3 = p2.add(_scale(perp_dir, finger_height + _KNOB_OVERLAP))
+        p4 = p1.add(_scale(perp_dir, finger_height + _KNOB_OVERLAP))
 
         try:
             wire = Part.makePolygon([p1, p2, p3, p4, p1])
@@ -223,6 +267,7 @@ def apply_finger_joints_to_panel(panel_face, edge_start, edge_end,
     if params is None:
         from joint_generator import JointParams
         params = JointParams()
+    thin_guard_enabled, min_tab_width = _thin_tab_guard_settings(params)
 
     # Determine which way fingers should protrude based on the face center
     edge_vec = edge_end.sub(edge_start)
@@ -255,6 +300,11 @@ def apply_finger_joints_to_panel(panel_face, edge_start, edge_end,
 
         result = panel_face
         for rect in knob_rects:
+            if thin_guard_enabled:
+                overlap_area = _shape_overlap_area(panel_face, rect)
+                overlap_width = overlap_area / max(1e-6, _KNOB_OVERLAP)
+                if overlap_width + 1e-9 < min_tab_width:
+                    continue
             try:
                 result = result.fuse(rect)
             except Exception as e:
@@ -271,7 +321,16 @@ def apply_finger_joints_to_panel(panel_face, edge_start, edge_end,
         )
 
         result = panel_face
+        socket_depth = max(
+            1e-6,
+            float(getattr(params, "tab_height", 0.0)) + max(0.0, float(getattr(params, "clearance", 0.0))),
+        )
         for rect in socket_rects:
+            if thin_guard_enabled:
+                cut_area = _shape_overlap_area(panel_face, rect)
+                cut_width = cut_area / socket_depth
+                if cut_width + 1e-9 < min_tab_width:
+                    continue
             try:
                 result = result.cut(rect)
             except Exception as e:

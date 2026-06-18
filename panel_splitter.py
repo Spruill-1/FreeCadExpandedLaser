@@ -69,7 +69,7 @@ class SubPanel:
 
 
 def compute_splits(panel_width, panel_height, envelope, exclusion_zones=None,
-                   layer_count=1, joint_allowance=0.0):
+                   layer_count=1, joint_allowance=0.0, split_density=1.0):
     """
     Compute automatic split lines for a panel that doesn't fit the envelope.
 
@@ -84,6 +84,8 @@ def compute_splits(panel_width, panel_height, envelope, exclusion_zones=None,
                      fits inside the envelope.
         joint_allowance: Extra space (mm) reserved per split edge for finger-
                          joint protrusions (typically ``material_thickness``).
+        split_density: Additional split aggressiveness factor. Values > 1.0
+                       force smaller/more pieces to improve nesting.
 
     Returns:
         List of SplitLine objects (may be empty if panel fits).
@@ -91,29 +93,57 @@ def compute_splits(panel_width, panel_height, envelope, exclusion_zones=None,
     eff_w = envelope.effective_width
     eff_h = envelope.effective_height
 
+    try:
+        density = max(1.0, float(split_density))
+    except Exception:
+        density = 1.0
+
+    x_oversize = panel_width > eff_w
+    y_oversize = panel_height > eff_h
+
+    x_pieces = (
+        _compute_axis_piece_count(
+            panel_width, eff_w,
+            layer_count=layer_count,
+            joint_allowance=joint_allowance,
+        )
+        if x_oversize else 1
+    )
+    y_pieces = (
+        _compute_axis_piece_count(
+            panel_height, eff_h,
+            layer_count=layer_count,
+            joint_allowance=joint_allowance,
+        )
+        if y_oversize else 1
+    )
+
+    # Apply density to the total piece grid, not each axis independently.
+    # This avoids density^2 blow-up when both axes need splitting.
+    if density > 1.0 and (x_oversize or y_oversize):
+        x_pieces, y_pieces = _apply_density_to_piece_grid(
+            panel_width, panel_height,
+            eff_w, eff_h,
+            x_pieces, y_pieces,
+            x_oversize, y_oversize,
+            density,
+        )
+
     splits = []
-
-    # Check X axis
-    if panel_width > eff_w:
-        x_splits = _compute_axis_splits(
-            panel_width, eff_w, "x", exclusion_zones,
-            layer_count, joint_allowance,
-        )
-        splits.extend(x_splits)
-
-    # Check Y axis
-    if panel_height > eff_h:
-        y_splits = _compute_axis_splits(
-            panel_height, eff_h, "y", exclusion_zones,
-            layer_count, joint_allowance,
-        )
-        splits.extend(y_splits)
+    if x_oversize and x_pieces > 1:
+        splits.extend(_axis_splits_from_piece_count(
+            panel_width, x_pieces, "x", exclusion_zones
+        ))
+    if y_oversize and y_pieces > 1:
+        splits.extend(_axis_splits_from_piece_count(
+            panel_height, y_pieces, "y", exclusion_zones
+        ))
 
     return splits
 
 
 def _compute_axis_splits(panel_dim, envelope_dim, axis, exclusion_zones=None,
-                         layer_count=1, joint_allowance=0.0):
+                         layer_count=1, joint_allowance=0.0, split_density=1.0):
     """Compute equal-interval splits along one axis.
 
     When *layer_count* > 1 the split positions will be staggered across
@@ -125,6 +155,27 @@ def _compute_axis_splits(panel_dim, envelope_dim, axis, exclusion_zones=None,
     We also reserve *joint_allowance* per split edge for finger-joint
     protrusions, so the usable envelope dimension is reduced accordingly.
     """
+    num_pieces = _compute_axis_piece_count(
+        panel_dim,
+        envelope_dim,
+        layer_count=layer_count,
+        joint_allowance=joint_allowance,
+    )
+
+    try:
+        density = max(1.0, float(split_density))
+    except Exception:
+        density = 1.0
+    if density > 1.0 and num_pieces > 1:
+        num_pieces = int(math.ceil(num_pieces * density))
+
+    return _axis_splits_from_piece_count(
+        panel_dim, num_pieces, axis, exclusion_zones
+    )
+
+
+def _compute_axis_piece_count(panel_dim, envelope_dim, layer_count=1, joint_allowance=0.0):
+    """Return the minimum number of pieces needed along one axis."""
     # Reserve space for one finger-joint protrusion on the end piece
     # (the worst-case stagger piece is always at a panel end, so it
     # only has one split edge).
@@ -135,26 +186,57 @@ def _compute_axis_splits(panel_dim, envelope_dim, axis, exclusion_zones=None,
     if layer_count > 1:
         # stagger factor: worst-case piece is (2L-1)/L * interval
         stagger_factor = (2 * layer_count - 1) / layer_count
-        num_pieces = math.ceil(panel_dim * stagger_factor / usable)
-    else:
-        num_pieces = math.ceil(panel_dim / usable)
+        return max(1, int(math.ceil(panel_dim * stagger_factor / usable)))
 
+    return max(1, int(math.ceil(panel_dim / usable)))
+
+
+def _axis_splits_from_piece_count(panel_dim, num_pieces, axis, exclusion_zones=None):
+    """Build split lines for a known piece count along an axis."""
     if num_pieces <= 1:
         return []
 
     interval = panel_dim / num_pieces
     splits = []
-
     for i in range(1, num_pieces):
         pos = interval * i
 
-        # Check against exclusion zones
         if exclusion_zones:
             pos = _adjust_for_exclusions(pos, exclusion_zones, interval * 0.1)
 
         splits.append(SplitLine(position=pos, axis=axis, is_manual=False))
-
     return splits
+
+
+def _apply_density_to_piece_grid(panel_width, panel_height, eff_w, eff_h,
+                                 x_pieces, y_pieces, x_oversize, y_oversize, density):
+    """Increase total grid pieces by density while avoiding per-axis blow-up."""
+    target_total = int(math.ceil(float(x_pieces * y_pieces) * float(density)))
+    if target_total <= x_pieces * y_pieces:
+        return x_pieces, y_pieces
+
+    x_cur = int(max(1, x_pieces))
+    y_cur = int(max(1, y_pieces))
+
+    while x_cur * y_cur < target_total:
+        if x_oversize and not y_oversize:
+            x_cur += 1
+            continue
+        if y_oversize and not x_oversize:
+            y_cur += 1
+            continue
+        if not x_oversize and not y_oversize:
+            break
+
+        # Prefer splitting the axis with the larger current normalized tile size.
+        ratio_x = (panel_width / x_cur) / max(1e-6, eff_w)
+        ratio_y = (panel_height / y_cur) / max(1e-6, eff_h)
+        if ratio_x >= ratio_y:
+            x_cur += 1
+        else:
+            y_cur += 1
+
+    return x_cur, y_cur
 
 
 def _adjust_for_exclusions(position, exclusion_zones, max_shift):

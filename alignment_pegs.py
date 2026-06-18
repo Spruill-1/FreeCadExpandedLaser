@@ -30,6 +30,7 @@ class PegParams:
     spacing: float = 100.0  # Center-to-center grid spacing (mm)
     edge_inset: float = 0.0  # 0 = auto (max(3 * material_thickness, 15mm))
     min_pegs: int = 2  # Minimum pegs per panel (for anti-rotation)
+    depth_offset: float = 0.25  # Shorten peg long axis to avoid protruding
 
     def resolve(self, material_thickness):
         """Fill in auto values based on material thickness.
@@ -50,6 +51,8 @@ class PegParams:
             # extension) plus generous clearance.  5× material thickness
             # or 20 mm, whichever is larger.
             self.edge_inset = max(material_thickness * 5, 20.0)
+        if self.depth_offset < 0:
+            self.depth_offset = 0.0
 
 
 @dataclass
@@ -206,7 +209,7 @@ def generate_peg_pieces(peg_holes, params, layer_count, material_thickness):
     *material_thickness*, the cut profile is:
 
         width  = peg_width   (cross-section dimension in the hole)
-        length = layer_count × material_thickness  (spans all layers)
+        length = layer_count × material_thickness - depth_offset
 
     The sheet thickness provides the other cross-section dimension of
     the dowel, which equals *material_thickness* and matches the hole's
@@ -222,9 +225,9 @@ def generate_peg_pieces(peg_holes, params, layer_count, material_thickness):
         List of PegPiece objects.
     """
     peg_height = layer_count * material_thickness
-    # The 2D cut profile: width = peg_width, length = peg_height
+    # The 2D cut profile: width = peg_width, length = panel depth minus offset.
     cut_width = params.peg_width
-    cut_length = peg_height
+    cut_length = max(0.1, peg_height - max(0.0, float(getattr(params, "depth_offset", 0.0))))
     pieces = []
 
     for i, hole in enumerate(peg_holes):
@@ -242,7 +245,7 @@ def generate_peg_pieces(peg_holes, params, layer_count, material_thickness):
                 length=cut_length,
                 height=peg_height,
                 face=peg_face,
-                label=f"Peg_{cut_width:.0f}x{cut_length:.0f}mm",
+                label=f"Peg_{_format_mm_value(cut_width)}x{_format_mm_value(cut_length)}mm",
             )
         )
 
@@ -287,6 +290,12 @@ def _make_rect_face(center, width, length, angle=0):
 
     wire = Part.makePolygon(points)
     return Part.Face(wire)
+
+
+def _format_mm_value(value):
+    """Format mm values compactly (e.g. 3, 5.75, 0.5)."""
+    txt = f"{float(value):.3f}".rstrip("0").rstrip(".")
+    return txt if txt else "0"
 
 
 def _in_exclusion_zone(center, width, length, exclusion_rects):

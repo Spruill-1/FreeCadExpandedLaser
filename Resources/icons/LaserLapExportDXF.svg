@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <rect x="4" y="4" width="56" height="56" rx="10" fill="#F5EEFF" stroke="#6940A8" stroke-width="2"/>
+  <path d="M 18 14 h 22 l 8 8 v 28 h -30 z" fill="#FFFFFF" stroke="#6940A8" stroke-width="2"/>
+  <path d="M 40 14 v 8 h 8" fill="none" stroke="#6940A8" stroke-width="2"/>
+  <text x="17" y="43" font-size="11" font-family="Arial, sans-serif" fill="#6940A8" font-weight="bold">DXF</text>
+</svg>

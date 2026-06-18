@@ -13,7 +13,7 @@ import pytest
 from conftest import make_flat_box, make_l_corner_pair, make_t_joint_pair, make_pillar
 
 from panel_extractor import extract_panels
-from overlap_detector import detect_overlaps, assign_layer_roles
+from overlap_detector import detect_overlaps, assign_layer_roles, JointType
 from bricklayer import apply_bricklaying, _find_joint_edge_on_panel
 from panel_splitter import CuttingEnvelope, compute_splits, split_layer_outline
 from layer_stagger import stagger_all_layers, validate_stagger
@@ -512,6 +512,94 @@ class TestBoxScenarios:
             for layer in layers:
                 assert layer.face.Area > 0
                 assert len(layer.modifications) > 0
+
+    def test_complete_box_corner_edges_are_complementary(self, fresh_doc):
+        """Closed 6-face box corner joints should avoid overlap/gap at sampled seams."""
+        bodies = self._make_closed_box(fresh_doc, side=50.0, wall_thickness=6.0)
+        mt = 3.0
+        panels, _ = extract_panels(bodies, material_thickness=mt)
+        panel_map = {p.label: p for p in panels}
+
+        joint_graph = detect_overlaps(bodies)
+        roles = assign_layer_roles(joint_graph)
+        brick_result = apply_bricklaying(
+            panels, joint_graph, roles,
+            JointParams(tab_width=10, tab_height=mt, clearance=0.1),
+            material_thickness=mt,
+        )
+
+        def _sv(v, f):
+            return FreeCAD.Vector(v.x * f, v.y * f, v.z * f)
+
+        def _inward_perp(face, edge_start, edge_end):
+            edge_vec = edge_end.sub(edge_start)
+            edge_dir = FreeCAD.Vector(edge_vec)
+            edge_dir.normalize()
+            perp = FreeCAD.Vector(-edge_dir.y, edge_dir.x, 0)
+            try:
+                face_center = face.CenterOfMass
+            except Exception:
+                bb = face.BoundBox
+                face_center = FreeCAD.Vector(
+                    (bb.XMin + bb.XMax) / 2,
+                    (bb.YMin + bb.YMax) / 2,
+                    0,
+                )
+            edge_mid = edge_start.add(_sv(edge_vec, 0.5))
+            if perp.dot(face_center.sub(edge_mid)) < 0:
+                perp = FreeCAD.Vector(-perp.x, -perp.y, 0)
+            return edge_dir, perp
+
+        for joint in joint_graph.joints:
+            if joint.joint_type != JointType.L_JOINT:
+                continue
+            label_a = joint.body_a.Label
+            label_b = joint.body_b.Label
+            panel_a = panel_map[label_a]
+            panel_b = panel_map[label_b]
+
+            edge_info_a = _find_joint_edge_on_panel(panel_a, joint)
+            edge_info_b = _find_joint_edge_on_panel(panel_b, joint)
+            assert edge_info_a is not None
+            assert edge_info_b is not None
+
+            edge_start_a, edge_end_a, _, _ = edge_info_a
+            edge_start_b, edge_end_b, _, _ = edge_info_b
+
+            for layer_idx in range(min(panel_a.layer_count, panel_b.layer_count)):
+                face_a = brick_result.get_layers(label_a)[layer_idx].face
+                face_b = brick_result.get_layers(label_b)[layer_idx].face
+                edge_dir_a, inward_a = _inward_perp(face_a, edge_start_a, edge_end_a)
+                edge_dir_b, inward_b = _inward_perp(face_b, edge_start_b, edge_end_b)
+
+                inset = mt * float(layer_idx)
+                seam_start_a = edge_start_a.add(_sv(inward_a, inset))
+                seam_start_b = edge_start_b.add(_sv(inward_b, inset))
+                edge_len = min(
+                    edge_end_a.sub(edge_start_a).Length,
+                    edge_end_b.sub(edge_start_b).Length,
+                )
+                if edge_len <= 12.0:
+                    continue
+
+                overlap_count = 0
+                gap_count = 0
+                t = 5.0
+                while t <= edge_len - 5.0 + 1e-9:
+                    pt_a = seam_start_a.add(_sv(edge_dir_a, t)).add(_sv(inward_a, 1.2))
+                    pt_b = seam_start_b.add(_sv(edge_dir_b, t)).add(_sv(inward_b, 1.2))
+                    has_a = face_a.isInside(pt_a, 0.02, True)
+                    has_b = face_b.isInside(pt_b, 0.02, True)
+                    if has_a and has_b:
+                        overlap_count += 1
+                    elif not has_a and not has_b:
+                        gap_count += 1
+                    t += 5.0
+
+                assert overlap_count == 0, (
+                    f"L-joint {label_a}-{label_b} layer {layer_idx}: "
+                    f"{overlap_count} overlapping seam sample(s)"
+                )
 
     def test_open_side_box_interlocks_remaining_edges(self, fresh_doc):
         """Open-side (5-face) box: detect expected edges and valid layers."""

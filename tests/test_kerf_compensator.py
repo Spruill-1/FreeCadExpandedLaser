@@ -81,6 +81,32 @@ class TestApplyKerfCompensation:
         # but the result should be a valid face
         assert result.Area > 0
 
+    def test_inner_kerf_override_changes_hole_compensation(self):
+        """Inner kerf override should affect hole sizing independently."""
+        outer = Part.makePolygon([
+            FreeCAD.Vector(0, 0, 0),
+            FreeCAD.Vector(100, 0, 0),
+            FreeCAD.Vector(100, 50, 0),
+            FreeCAD.Vector(0, 50, 0),
+            FreeCAD.Vector(0, 0, 0),
+        ])
+        inner = Part.makePolygon([
+            FreeCAD.Vector(30, 15, 0),
+            FreeCAD.Vector(70, 15, 0),
+            FreeCAD.Vector(70, 35, 0),
+            FreeCAD.Vector(30, 35, 0),
+            FreeCAD.Vector(30, 15, 0),
+        ])
+        face = Part.Face([outer, inner])
+
+        default_result = apply_kerf_compensation(face, 0.2)
+        tighter_hole_result = apply_kerf_compensation(
+            face, 0.2, inner_kerf_width=0.4
+        )
+
+        # Inner-kerf override should produce a measurably different result.
+        assert abs(tighter_hole_result.Area - default_result.Area) > 0.1
+
 
 class TestApplyKerfToWire:
     """Tests for apply_kerf_to_wire()."""

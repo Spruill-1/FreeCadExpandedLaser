@@ -52,22 +52,29 @@ def stagger_splits(base_splits, layer_count, layer_index, panel_width, panel_hei
         num_pieces = len(axis_splits) + 1
         interval = panel_dim / num_pieces
 
-        # Offset for this layer: shift by layer stagger plus optional
-        # per-panel phase (0..1) to decorrelate seam positions between
-        # adjacent same-sized panels.
+        # Offset for this layer: base layer stagger plus optional per-panel
+        # phase to decorrelate seam positions between adjacent panels.
         if layer_count <= 0:
             layer_fraction = 0.0
         else:
-            layer_fraction = layer_index / layer_count
-        phase = panel_phase % 1.0
-        offset = (layer_fraction + phase) * interval
-        new_pos = split.position + offset
+            # Keep phase on discrete layer slots so staggering remains
+            # envelope-safe across thin strips and highly split panels.
+            phase = panel_phase % 1.0
+            slot = int((phase * layer_count) + 0.5) % layer_count
+            layer_fraction = ((layer_index + slot) % layer_count) / layer_count
+        offset = layer_fraction * interval
+        # Circular shift within panel extent.
+        # Wrapping must be by full panel_dim (not interval), otherwise large
+        # phases can collapse neighboring splits and create oversized pieces.
+        new_pos = (split.position + offset) % panel_dim
 
-        # Wrap around if offset pushes past panel boundary
+        # Keep split away from outer boundaries by at least min_piece_size.
+        # Use iterative interval shifts to preserve split count instead of
+        # dropping lines that start near boundaries after staggering.
         while new_pos >= panel_dim - min_piece_size:
-            new_pos = new_pos - interval
+            new_pos -= interval
         while new_pos <= min_piece_size:
-            new_pos = new_pos + interval
+            new_pos += interval
 
         # Validate against exclusion zones
         if exclusion_zones:

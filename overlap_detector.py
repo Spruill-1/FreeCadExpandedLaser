@@ -368,6 +368,7 @@ def assign_layer_roles(joint_graph):
                         FreeCAD.Console.PrintWarning(
                             "LaserLap: Joint graph contains an odd cycle — "
                             "consistent bricklaying is impossible. "
+                            f"Conflict edge: '{current}' ↔ '{other}'. "
                             "Forced assignment will be used at one corner.\n"
                         )
                         # Force it anyway — user will need to accept suboptimal

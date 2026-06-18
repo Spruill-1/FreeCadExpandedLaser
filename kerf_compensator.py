@@ -13,7 +13,7 @@ import FreeCAD
 import Part
 
 
-def apply_kerf_compensation(face, kerf_width):
+def apply_kerf_compensation(face, kerf_width, inner_kerf_width=None):
     """
     Apply kerf compensation to a 2D face.
 
@@ -23,6 +23,8 @@ def apply_kerf_compensation(face, kerf_width):
     Args:
         face: Part.Face — the 2D panel face with all features.
         kerf_width: Laser beam kerf width in mm.
+        inner_kerf_width: Optional kerf override for inner wires (holes).
+                         If None, uses kerf_width.
 
     Returns:
         Modified Part.Face with kerf compensation applied.
@@ -30,7 +32,10 @@ def apply_kerf_compensation(face, kerf_width):
     if kerf_width <= 0:
         return face
 
-    offset = kerf_width / 2
+    outer_offset = kerf_width / 2
+    if inner_kerf_width is None:
+        inner_kerf_width = kerf_width
+    inner_offset = max(0.0, float(inner_kerf_width)) / 2.0
 
     try:
         # Get outer wire and inner wires
@@ -38,7 +43,7 @@ def apply_kerf_compensation(face, kerf_width):
         inner_wires = [w for w in face.Wires if not w.isSame(outer_wire)]
 
         # Offset outer wire outward (positive offset = outward for CCW wires)
-        outer_compensated = _offset_wire(outer_wire, offset)
+        outer_compensated = _offset_wire(outer_wire, outer_offset)
 
         # Offset inner wires inward (shrinking drawn holes) so that after
         # the laser kerf enlarges the physical hole, it matches nominal.
@@ -46,7 +51,7 @@ def apply_kerf_compensation(face, kerf_width):
         # the hole center, making the drawn hole smaller.
         inner_compensated = []
         for wire in inner_wires:
-            compensated = _offset_wire(wire, -offset)
+            compensated = _offset_wire(wire, -inner_offset)
             if compensated:
                 inner_compensated.append(compensated)
 

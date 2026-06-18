@@ -213,8 +213,9 @@ def _apply_l_joint(joint, panel_map, result, layer_roles, joint_params,
     ``tab_height`` (= material thickness).  This creates interlocking
     finger teeth without any piece exceeding its original dimensions.
 
-    The socket sets swap between layers so that L0 and L1 have reversed
-    tooth patterns, producing the bricklaying interlock.
+    The socket sets still swap between layers for bricklaying tooth phase,
+    but layer insets are cumulative by stack depth so multi-layer walls
+    nest concentrically (e.g. for 2 mm material: L1=0, L2=2, L3=4 mm).
 
     ``corner_parity`` (0 or 1) flips the socket set for this corner
     relative to the base role assignment.  Joints sharing a panel are
@@ -230,9 +231,6 @@ def _apply_l_joint(joint, panel_map, result, layer_roles, joint_params,
 
     panel_a = panel_map[label_a]
     panel_b = panel_map[label_b]
-
-    role_a = layer_roles.get(label_a, 0)
-    role_b = layer_roles.get(label_b, 1)
 
     # Find the joint edge on each panel's 2D outline
     edge_info_a = _find_joint_edge_on_panel(panel_a, joint)
@@ -275,20 +273,14 @@ def _apply_l_joint(joint, panel_map, result, layer_roles, joint_params,
         set_a_for_b, set_b_for_b = set_b, set_a
 
     # -------------------------------------------------------------------
-    # Modify each layer — each panel receives SOCKETS ONLY (no knobs) at
-    # one set of positions.  The "proud" set (where the panel keeps its
-    # original edge) swaps between layers for the bricklaying pattern.
-    #
-    # "Extends" layer: sockets at set_b → proud at set_a
-    # "Recedes" layer: sockets at set_a → proud at set_b
-    #
-    # At every edge position one panel is proud and the other recessed,
-    # creating interlocking fingers that never exceed the panel's
-    # original outer dimension.
+    # Modify each layer — each panel receives SOCKETS ONLY (no knobs).
+    # Assignment is resolved *per joint* so Panel A and Panel B always
+    # get complementary socket sets on every layer, even when global panel
+    # role coloring is imperfect on odd cycles.
     # -------------------------------------------------------------------
     for layer_idx in range(panel_a.layer_count):
         layer = result.layer_outlines[label_a][layer_idx]
-        inset_depth = joint_params.tab_height if (layer_idx % 2 == 1) else 0.0
+        inset_depth = joint_params.tab_height * float(layer_idx)
         edge_start_for_layer = edge_start_a
         edge_end_for_layer = edge_end_a
         if inset_depth > 0:
@@ -302,8 +294,8 @@ def _apply_l_joint(joint, panel_map, result, layer_roles, joint_params,
                 f"L-joint inner-envelope inset by {inset_depth:.1f}mm"
             )
 
-        extends = ((layer_idx % 2 == 0) == (role_a == 0)) != (corner_parity == 1)
-        socket_positions_a = set_b if extends else set_a
+        a_uses_primary_phase = ((layer_idx + int(corner_parity)) % 2 == 0)
+        socket_positions_a = set_b if a_uses_primary_phase else set_a
 
         layer.face = apply_finger_joints_to_panel(
             layer.face, edge_start_for_layer, edge_end_for_layer,
@@ -312,7 +304,7 @@ def _apply_l_joint(joint, panel_map, result, layer_roles, joint_params,
         )
         layer.modifications.append(
             f"L-joint recession teeth with '{label_b}' "
-            f"({'primary' if extends else 'secondary'} set)"
+            f"({'primary' if a_uses_primary_phase else 'secondary'} set)"
         )
         layer.outline = (layer.face.OuterWire
                          if hasattr(layer.face, "OuterWire")
@@ -320,7 +312,7 @@ def _apply_l_joint(joint, panel_map, result, layer_roles, joint_params,
 
     for layer_idx in range(panel_b.layer_count):
         layer = result.layer_outlines[label_b][layer_idx]
-        inset_depth = joint_params.tab_height if (layer_idx % 2 == 1) else 0.0
+        inset_depth = joint_params.tab_height * float(layer_idx)
         edge_start_for_layer = edge_start_b
         edge_end_for_layer = edge_end_b
         if inset_depth > 0:
@@ -334,8 +326,9 @@ def _apply_l_joint(joint, panel_map, result, layer_roles, joint_params,
                 f"L-joint inner-envelope inset by {inset_depth:.1f}mm"
             )
 
-        extends_b = ((layer_idx % 2 == 0) == (role_b == 0)) != (corner_parity == 1)
-        socket_positions_b = set_b_for_b if extends_b else set_a_for_b
+        # Panel B always uses the complementary set to Panel A.
+        a_uses_primary_phase = ((layer_idx + int(corner_parity)) % 2 == 0)
+        socket_positions_b = set_a_for_b if a_uses_primary_phase else set_b_for_b
 
         layer.face = apply_finger_joints_to_panel(
             layer.face, edge_start_for_layer, edge_end_for_layer,
@@ -344,7 +337,7 @@ def _apply_l_joint(joint, panel_map, result, layer_roles, joint_params,
         )
         layer.modifications.append(
             f"L-joint recession teeth with '{label_a}' "
-            f"({'primary' if extends_b else 'secondary'} set)"
+            f"({'complementary-primary' if a_uses_primary_phase else 'complementary-secondary'} set)"
         )
         layer.outline = (layer.face.OuterWire
                          if hasattr(layer.face, "OuterWire")

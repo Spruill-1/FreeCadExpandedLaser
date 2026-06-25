@@ -13,7 +13,7 @@ from xml.sax.saxutils import escape
 import FreeCAD
 import Part
 
-_ENGRAVE_OVERLAY_SUFFIX_RE = re.compile(r"_(Label|Guide)(?:_\d+)?$", re.IGNORECASE)
+_ENGRAVE_OVERLAY_SUFFIX_RE = re.compile(r"_(Label|Guide)(?:_?\d+)?$", re.IGNORECASE)
 
 
 def _is_engrave_overlay_label(label_text):
@@ -87,51 +87,63 @@ def _export_svg(filename, cut_objects, engrave_objects, export_layer_plates=None
                 engrave_color = o.EngraveColor
                 break
 
-    all_shapes = []
-    for obj in cut_objects + engrave_objects:
-        if hasattr(obj, "Shape"):
-            all_shapes.append(obj.Shape)
+    settings = _doc_export_settings()
+    nested_svg = _build_nested_export_svg(
+        cut_objects,
+        engrave_objects,
+        cut_color,
+        engrave_color,
+        settings,
+    )
+    if nested_svg:
+        with open(filename, "w") as f:
+            f.write(nested_svg)
+    else:
+        all_shapes = []
+        for obj in cut_objects + engrave_objects:
+            if hasattr(obj, "Shape"):
+                all_shapes.append(obj.Shape)
 
-    if not all_shapes:
-        FreeCAD.Console.PrintWarning("LaserLap: No shapes to export\n")
-        return
+        if not all_shapes:
+            FreeCAD.Console.PrintWarning("LaserLap: No shapes to export\n")
+            return
 
-    compound = Part.Compound(all_shapes)
-    bb = compound.BoundBox
+        compound = Part.Compound(all_shapes)
+        bb = compound.BoundBox
 
-    margin = 5
-    width = bb.XLength + 2 * margin
-    height = bb.YLength + 2 * margin
+        margin = 5
+        width = bb.XLength + 2 * margin
+        height = bb.YLength + 2 * margin
 
-    svg_lines = [
-        '<?xml version="1.0" encoding="UTF-8"?>',
-        f'<svg xmlns="http://www.w3.org/2000/svg" '
-        f'width="{width:.2f}mm" height="{height:.2f}mm" '
-        f'viewBox="{bb.XMin - margin:.2f} {bb.YMin - margin:.2f} '
-        f'{width:.2f} {height:.2f}">',
-    ]
+        svg_lines = [
+            '<?xml version="1.0" encoding="UTF-8"?>',
+            f'<svg xmlns="http://www.w3.org/2000/svg" '
+            f'width="{width:.2f}mm" height="{height:.2f}mm" '
+            f'viewBox="{bb.XMin - margin:.2f} {bb.YMin - margin:.2f} '
+            f'{width:.2f} {height:.2f}">',
+        ]
 
-    # Cut group
-    svg_lines.append(f'  <g id="cut" stroke="{cut_color}" fill="none" stroke-width="0.1">')
-    for obj in cut_objects:
-        if hasattr(obj, "Shape"):
-            svg_lines.extend(_shape_to_svg(obj.Shape, "    "))
-    svg_lines.append("  </g>")
-
-    # Engrave group
-    if engrave_objects:
-        svg_lines.append(
-            f'  <g id="engrave" stroke="{engrave_color}" fill="none" stroke-width="0.1">'
-        )
-        for obj in engrave_objects:
+        # Cut group
+        svg_lines.append(f'  <g id="cut" stroke="{cut_color}" fill="none" stroke-width="0.1">')
+        for obj in cut_objects:
             if hasattr(obj, "Shape"):
                 svg_lines.extend(_shape_to_svg(obj.Shape, "    "))
         svg_lines.append("  </g>")
 
-    svg_lines.append("</svg>")
+        # Engrave group
+        if engrave_objects:
+            svg_lines.append(
+                f'  <g id="engrave" stroke="{engrave_color}" fill="none" stroke-width="0.1">'
+            )
+            for obj in engrave_objects:
+                if hasattr(obj, "Shape"):
+                    svg_lines.extend(_shape_to_svg(obj.Shape, "    "))
+            svg_lines.append("  </g>")
 
-    with open(filename, "w") as f:
-        f.write("\n".join(svg_lines))
+        svg_lines.append("</svg>")
+
+        with open(filename, "w") as f:
+            f.write("\n".join(svg_lines))
 
     FreeCAD.Console.PrintMessage(f"LaserLap: Exported SVG to {filename}\n")
     map_filename = _export_svg_piece_map(filename, cut_objects)
@@ -387,6 +399,11 @@ def _build_piece_map_svg(records):
     panel_bounds = _extract_source_panel_bounds(panel_names)
 
     if panel_bounds:
+        sorted_panel_bounds = sorted(panel_bounds, key=lambda x: x["label"])
+        panel_colors = {
+            str(pb["label"]): view_fill_palette[idx % len(view_fill_palette)]
+            for idx, pb in enumerate(sorted_panel_bounds)
+        }
         view_specs = [
             ("Top (X/Y)", "xmin", "xmax", "ymin", "ymax"),
             ("Front (X/Z)", "xmin", "xmax", "zmin", "zmax"),
@@ -422,23 +439,52 @@ def _build_piece_map_svg(records):
             span_b = max(1.0, max_b - min_b)
             scale = min(data_w / span_a, data_h / span_b)
 
-            for pb_idx, pb in enumerate(sorted(panel_bounds, key=lambda x: x["label"])):
+            for pb in sorted_panel_bounds:
                 rx = data_x0 + (float(pb[a_min_key]) - min_a) * scale
                 rw = max(0.8, (float(pb[a_max_key]) - float(pb[a_min_key])) * scale)
                 ry = data_y0 + (max_b - float(pb[b_max_key])) * scale
                 rh = max(0.8, (float(pb[b_max_key]) - float(pb[b_min_key])) * scale)
-                fill = view_fill_palette[pb_idx % len(view_fill_palette)]
+                fill = panel_colors.get(str(pb["label"]), view_fill_palette[0])
                 body.append(
                     f'  <rect x="{rx:.3f}" y="{ry:.3f}" width="{rw:.3f}" height="{rh:.3f}" '
                     f'stroke="{line_color}" fill="{fill}" fill-opacity="0.45" stroke-width="0.14"/>'
                 )
-                label_x = rx + min(rw * 0.5, 20.0)
-                label_y = ry + min(max(2.4, rh * 0.55), max(2.4, rh - 0.5))
-                body.append(
-                    f'  <text x="{label_x:.3f}" y="{label_y:.3f}" font-size="2.4" '
-                    f'fill="{text_color}" stroke="none">{escape(pb["label"])}</text>'
-                )
-        cursor_y += view_h + 8.0
+        cursor_y += view_h + 5.0
+
+        body.append('  <g id="assembly-legend">')
+        body.append(
+            f'  <text x="{margin:.2f}" y="{cursor_y + 3.6:.2f}" font-size="3.0" '
+            f'fill="{text_color}" stroke="none">Panel legend</text>'
+        )
+        legend_x = margin
+        legend_y = cursor_y + 5.0
+        legend_max_x = margin + content_w
+        swatch_w = 3.2
+        swatch_h = 2.4
+        legend_font = 2.5
+        legend_row_h = 4.8
+        for pb in sorted_panel_bounds:
+            panel_label = str(pb["label"] or "")
+            if not panel_label:
+                continue
+            item_w = max(16.0, 7.0 + (len(panel_label) * 1.35))
+            if legend_x > margin and (legend_x + item_w) > legend_max_x:
+                legend_x = margin
+                legend_y += legend_row_h
+            fill = panel_colors.get(panel_label, view_fill_palette[0])
+            body.append(
+                f'  <rect x="{legend_x:.3f}" y="{legend_y:.3f}" width="{swatch_w:.3f}" '
+                f'height="{swatch_h:.3f}" stroke="{line_color}" fill="{fill}" '
+                'fill-opacity="0.55" stroke-width="0.12"/>'
+            )
+            body.append(
+                f'  <text x="{legend_x + swatch_w + 1.2:.3f}" '
+                f'y="{legend_y + swatch_h - 0.1:.3f}" font-size="{legend_font:.2f}" '
+                f'fill="{text_color}" stroke="none">{escape(panel_label)}</text>'
+            )
+            legend_x += item_w
+        body.append("  </g>")
+        cursor_y = legend_y + legend_row_h + 2.0
     else:
         body.append(
             f'  <text x="{margin:.2f}" y="{cursor_y + 4.2:.2f}" font-size="3.1" '
@@ -520,6 +566,14 @@ def _export_svg_piece_map(filename, cut_objects):
     return map_filename
 
 
+def _clamp01(value, default=1.0):
+    """Clamp a numeric value into [0, 1]."""
+    try:
+        return max(0.0, min(1.0, float(value)))
+    except Exception:
+        return max(0.0, min(1.0, float(default)))
+
+
 def _doc_export_settings():
     """Read envelope and export settings from the active LaserLap feature."""
     settings = {
@@ -527,6 +581,7 @@ def _doc_export_settings():
         "envelope_h": 300.0,
         "margin": 5.0,
         "piece_gap": 2.0,
+        "nesting_aggressiveness": 1.0,
         "export_layer_plates": True,
     }
 
@@ -542,6 +597,10 @@ def _doc_export_settings():
             settings["envelope_h"] = float(getattr(obj, "EnvelopeHeight", settings["envelope_h"]))
             settings["margin"] = max(0.0, float(getattr(obj, "EnvelopeMargin", settings["margin"])))
             settings["piece_gap"] = max(0.0, float(getattr(obj, "PieceGap", settings["piece_gap"])))
+            settings["nesting_aggressiveness"] = _clamp01(
+                getattr(obj, "NestingAggressiveness", settings["nesting_aggressiveness"]),
+                default=settings["nesting_aggressiveness"],
+            )
             settings["export_layer_plates"] = bool(
                 getattr(obj, "ExportLayerPlates", settings["export_layer_plates"])
             )
@@ -570,13 +629,9 @@ def _overlay_base_piece_label(label_text):
     raw = str(label_text or "")
     if raw.startswith("LL_"):
         raw = raw[3:]
-    # Duplicate overlays are emitted as ..._Label_2 / ..._Guide_2.
-    tail = raw.rsplit("_", 1)
-    if len(tail) == 2 and tail[1].isdigit():
-        raw = tail[0]
-    for suffix in ("_Label", "_Guide"):
-        if raw.endswith(suffix):
-            return raw[:-len(suffix)]
+    m = _ENGRAVE_OVERLAY_SUFFIX_RE.search(raw)
+    if m:
+        return raw[:m.start()]
     return raw
 
 
@@ -586,7 +641,9 @@ def _extract_layer_plate_records(cut_objects, engrave_objects):
     for obj in engrave_objects:
         if not hasattr(obj, "Shape"):
             continue
-        base = _overlay_base_piece_label(getattr(obj, "Label", ""))
+        base = str(getattr(obj, "SourcePieceLabel", "") or "")
+        if not base:
+            base = _overlay_base_piece_label(getattr(obj, "Label", ""))
         if not base:
             continue
         overlays_by_piece.setdefault(base, []).append(obj.Shape)
@@ -595,6 +652,10 @@ def _extract_layer_plate_records(cut_objects, engrave_objects):
     for obj in cut_objects:
         if not hasattr(obj, "Shape"):
             continue
+        label_text = str(getattr(obj, "Label", "") or "")
+        if not label_text.startswith("LL_"):
+            continue
+
         shape = obj.Shape
         bb = shape.BoundBox
         w = float(bb.XLength)
@@ -602,20 +663,51 @@ def _extract_layer_plate_records(cut_objects, engrave_objects):
         if w <= 0.0 or h <= 0.0:
             continue
 
+        is_peg = label_text.startswith("LL_Peg")
+        if is_peg:
+            peg_label = label_text[3:] if label_text.startswith("LL_") else label_text
+            records.append({
+                "obj": obj,
+                "shape": shape,
+                "piece_label": peg_label,
+                "panel": "__Pegs__",
+                "layer": 0,
+                "width": w,
+                "height": h,
+                "overlays": [],
+            })
+            continue
+
+        source_panel = str(getattr(obj, "SourcePanelLabel", "") or "")
+        has_layer_meta = hasattr(obj, "SourceLayerIndex")
+        if not source_panel and not has_layer_meta:
+            # Legacy fallback: only keep LL_ objects that still look like
+            # panel-piece labels (must include layer token).
+            if "-L" not in label_text:
+                continue
+
         piece_label = str(getattr(obj, "SourcePieceLabel", "") or "")
         if not piece_label:
-            piece_label = str(getattr(obj, "Label", ""))
+            piece_label = label_text
             if piece_label.startswith("LL_"):
                 piece_label = piece_label[3:]
+
+        # Ignore helper/layout items that still slipped through fallback.
+        if "-L" not in piece_label:
+            continue
 
         try:
             layer = int(getattr(obj, "SourceLayerIndex", _layer_index_from_piece_label(piece_label)))
         except Exception:
             layer = _layer_index_from_piece_label(piece_label)
+        panel_label = str(getattr(obj, "SourcePanelLabel", "") or "")
+        if not panel_label and "-L" in piece_label:
+            panel_label = piece_label.split("-L", 1)[0]
         records.append({
             "obj": obj,
             "shape": shape,
             "piece_label": piece_label,
+            "panel": panel_label,
             "layer": max(0, layer),
             "width": w,
             "height": h,
@@ -648,22 +740,55 @@ def _place_on_plate(plate, record, usable_w, usable_h, gap):
     return True
 
 
-def _pack_into_plates(records, usable_w, usable_h, gap):
-    """Pack records into one or more plates using first-fit shelf packing."""
+def _record_panel_key(record):
+    """Return the panel key used for nesting aggression panel-mix limits."""
+    panel = str(record.get("panel", "") or "").strip()
+    return panel or "__unknown__"
+
+
+def _pack_into_plates(records, usable_w, usable_h, gap, nesting_aggressiveness=1.0):
+    """Pack records into plates with adjustable cross-panel mixing aggressiveness."""
     if not records:
         return []
 
+    panel_keys = sorted({_record_panel_key(r) for r in records})
+    panel_count = max(1, len(panel_keys))
+    nesting_scale = _clamp01(nesting_aggressiveness, default=1.0)
+    max_panels_per_plate = 1 + int(round((panel_count - 1) * nesting_scale))
+    max_panels_per_plate = max(1, min(panel_count, max_panels_per_plate))
+
     ordered = sorted(
         records,
-        key=lambda r: (float(r["height"]), float(r["width"])),
+        key=lambda r: (
+            _record_panel_key(r),
+            float(r["height"]),
+            float(r["width"]),
+        ),
         reverse=True,
     )
 
     plates = []
     for rec in ordered:
+        rec_panel = _record_panel_key(rec)
         placed = False
-        for plate in plates:
+        candidate_plates = sorted(
+            plates,
+            key=lambda plate: (
+                0 if rec_panel in plate.get("panels", set()) else 1,
+                len(plate.get("panels", set())),
+                len(plate.get("placements", [])),
+            ),
+        )
+        for plate in candidate_plates:
+            plate_panels = set(plate.get("panels", set()) or set())
+            if (
+                rec_panel not in plate_panels
+                and len(plate_panels) >= max_panels_per_plate
+            ):
+                continue
             if _place_on_plate(plate, rec, usable_w, usable_h, gap):
+                plate_panels.add(rec_panel)
+                plate["panels"] = plate_panels
                 placed = True
                 break
 
@@ -675,10 +800,12 @@ def _pack_into_plates(records, usable_w, usable_h, gap):
             "cursor_x": 0.0,
             "cursor_y": 0.0,
             "row_height": 0.0,
+            "panels": set(),
         }
         if not _place_on_plate(new_plate, rec, usable_w, usable_h, gap):
             # Oversized piece fallback: force placement on its own plate.
             new_plate["placements"].append({"record": rec, "x": 0.0, "y": 0.0})
+        new_plate["panels"].add(rec_panel)
         plates.append(new_plate)
 
     return plates
@@ -691,9 +818,8 @@ def _translate_shape(shape, dx, dy):
     return moved
 
 
-def _write_plate_svg(filename, placements, plate_w, plate_h, margin,
-                     cut_color, engrave_color):
-    """Write one nested plate SVG file."""
+def _collect_plate_shapes(placements, margin, origin_x=0.0, origin_y=0.0):
+    """Collect translated cut/engrave shapes for one nested plate placement list."""
     cut_shapes = []
     engrave_shapes = []
 
@@ -703,8 +829,8 @@ def _write_plate_svg(filename, placements, plate_w, plate_h, margin,
         y = float(placement["y"])
         shape = rec["shape"]
         bb = shape.BoundBox
-        dx = margin + x - bb.XMin
-        dy = margin + y - bb.YMin
+        dx = float(origin_x) + float(margin) + x - bb.XMin
+        dy = float(origin_y) + float(margin) + y - bb.YMin
 
         try:
             cut_shapes.append(_translate_shape(shape, dx, dy))
@@ -716,6 +842,135 @@ def _write_plate_svg(filename, placements, plate_w, plate_h, margin,
                 engrave_shapes.append(_translate_shape(ov_shape, dx, dy))
             except Exception:
                 continue
+
+    return cut_shapes, engrave_shapes
+
+
+def _build_nested_export_svg(cut_objects, engrave_objects, cut_color, engrave_color, settings):
+    """Build the primary SVG as nested plates instead of raw LL layout coordinates."""
+    records = _extract_layer_plate_records(cut_objects, engrave_objects)
+    if not records:
+        return None
+
+    plate_w = max(1.0, float(settings.get("envelope_w", 300.0)))
+    plate_h = max(1.0, float(settings.get("envelope_h", 300.0)))
+    margin = max(0.0, float(settings.get("margin", 5.0)))
+    usable_w = max(1.0, plate_w - 2.0 * margin)
+    usable_h = max(1.0, plate_h - 2.0 * margin)
+    gap = max(0.0, float(settings.get("piece_gap", 2.0)))
+    nesting_aggressiveness = _clamp01(
+        settings.get("nesting_aggressiveness", 1.0),
+        default=1.0,
+    )
+
+    by_layer = {}
+    for rec in records:
+        by_layer.setdefault(int(rec["layer"]), []).append(rec)
+
+    plate_entries = []
+    for layer in sorted(by_layer.keys()):
+        plates = _pack_into_plates(
+            by_layer[layer],
+            usable_w,
+            usable_h,
+            gap,
+            nesting_aggressiveness=nesting_aggressiveness,
+        )
+        for idx, plate in enumerate(plates, start=1):
+            plate_entries.append({
+                "layer": int(layer),
+                "plate_index": int(idx),
+                "placements": list(plate.get("placements", []) or []),
+            })
+
+    if not plate_entries:
+        return None
+
+    outer_margin = 5.0
+    title_h = 6.0
+    section_gap = 8.0
+    page_w = plate_w + (2.0 * outer_margin)
+    page_h = (
+        (2.0 * outer_margin)
+        + (len(plate_entries) * (title_h + plate_h))
+        + (max(0, len(plate_entries) - 1) * section_gap)
+    )
+    page_h = max(120.0, page_h)
+
+    svg_lines = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        f'<svg xmlns="http://www.w3.org/2000/svg" '
+        f'width="{page_w:.2f}mm" height="{page_h:.2f}mm" '
+        f'viewBox="0 0 {page_w:.2f} {page_h:.2f}">',
+        '  <g id="nested-plates-meta" stroke="#1A3A8A" fill="none" stroke-width="0.15">',
+    ]
+
+    cursor_y = outer_margin
+    for entry in plate_entries:
+        layer_num = int(entry["layer"]) + 1
+        plate_idx = int(entry["plate_index"])
+        plate_x = outer_margin
+        plate_y = cursor_y + title_h
+        svg_lines.append(
+            f'    <text x="{plate_x:.2f}" y="{cursor_y + 4.2:.2f}" '
+            'font-size="3.6" fill="#1A3A8A" stroke="none">'
+            f'Layer L{layer_num} - Plate {plate_idx}</text>'
+        )
+        svg_lines.append(
+            f'    <rect x="{plate_x:.3f}" y="{plate_y:.3f}" '
+            f'width="{plate_w:.3f}" height="{plate_h:.3f}" '
+            'stroke-dasharray="1.2,1.2"/>'
+        )
+        cursor_y = plate_y + plate_h + section_gap
+    svg_lines.append("  </g>")
+
+    svg_lines.append(f'  <g id="cut" stroke="{cut_color}" fill="none" stroke-width="0.1">')
+    cursor_y = outer_margin
+    for entry in plate_entries:
+        plate_x = outer_margin
+        plate_y = cursor_y + title_h
+        cut_shapes, _engrave_shapes = _collect_plate_shapes(
+            entry["placements"],
+            margin,
+            origin_x=plate_x,
+            origin_y=plate_y,
+        )
+        for shape in cut_shapes:
+            svg_lines.extend(_shape_to_svg(shape, "    "))
+        cursor_y = plate_y + plate_h + section_gap
+    svg_lines.append("  </g>")
+
+    svg_lines.append(
+        f'  <g id="engrave" stroke="{engrave_color}" fill="none" stroke-width="0.1">'
+    )
+    cursor_y = outer_margin
+    for entry in plate_entries:
+        plate_x = outer_margin
+        plate_y = cursor_y + title_h
+        _cut_shapes, engrave_shapes = _collect_plate_shapes(
+            entry["placements"],
+            margin,
+            origin_x=plate_x,
+            origin_y=plate_y,
+        )
+        for shape in engrave_shapes:
+            svg_lines.extend(_shape_to_svg(shape, "    "))
+        cursor_y = plate_y + plate_h + section_gap
+    svg_lines.append("  </g>")
+
+    svg_lines.append("</svg>")
+    return "\n".join(svg_lines)
+
+
+def _write_plate_svg(filename, placements, plate_w, plate_h, margin,
+                     cut_color, engrave_color):
+    """Write one nested plate SVG file."""
+    cut_shapes, engrave_shapes = _collect_plate_shapes(
+        placements,
+        margin,
+        origin_x=0.0,
+        origin_y=0.0,
+    )
 
     svg_lines = [
         '<?xml version="1.0" encoding="UTF-8"?>',
@@ -771,7 +1026,13 @@ def _export_svg_layer_plates(filename, cut_objects, engrave_objects,
     base, _ = os.path.splitext(filename)
     written = []
     for layer in sorted(by_layer.keys()):
-        plates = _pack_into_plates(by_layer[layer], usable_w, usable_h, gap)
+        plates = _pack_into_plates(
+            by_layer[layer],
+            usable_w,
+            usable_h,
+            gap,
+            nesting_aggressiveness=settings.get("nesting_aggressiveness", 1.0),
+        )
         for idx, plate in enumerate(plates, start=1):
             plate_filename = f"{base}_L{int(layer) + 1}_plate{idx}.svg"
             _write_plate_svg(

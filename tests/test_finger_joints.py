@@ -3,7 +3,10 @@
 test_finger_joints.py — Tests for finger-joint thin-tab guarding.
 """
 
-from finger_joints import compute_finger_positions
+import FreeCAD
+import Part
+
+from finger_joints import apply_finger_joints_to_panel, compute_finger_positions
 from joint_generator import JointParams
 
 
@@ -46,3 +49,27 @@ class TestThinTabGuard:
         positions = compute_finger_positions(100.0, params=params)
         assert len(positions) == 3
         assert min((b - a) for (a, b) in positions) >= 12.0 - 1e-6
+
+    def test_guarded_knob_application_does_not_crash(self):
+        base = Part.makePlane(50.0, 30.0)
+        edge_start = FreeCAD.Vector(0, 0, 0)
+        edge_end = FreeCAD.Vector(50, 0, 0)
+
+        params = JointParams(
+            tab_width=10.0,
+            tab_height=3.0,
+            min_tabs=1,
+        )
+        params.prevent_thin_tabs = True
+        params.min_tab_width = 0.5
+
+        result = apply_finger_joints_to_panel(
+            base,
+            edge_start,
+            edge_end,
+            side="knob",
+            params=params,
+        )
+
+        assert result is not None
+        assert float(result.Area) > float(base.Area)

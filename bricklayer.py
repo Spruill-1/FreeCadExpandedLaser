@@ -25,6 +25,8 @@ from finger_joints import (
     compute_finger_positions,
 )
 
+_ENABLE_BRICKLAYER_WIRE_CORE = False
+
 
 # ---------------------------------------------------------------------------
 # Data classes
@@ -248,10 +250,33 @@ def _apply_l_joint(joint, panel_map, result, layer_roles, joint_params,
 
     # Compute two complementary position sets that together cover the
     # full edge with no gaps.
-    edge_length_a = edge_end_a.sub(edge_start_a).Length
-    set_a, set_b = compute_complementary_finger_positions(
-        edge_length_a, joint_params
-    )
+    try:
+        edge_length_a = float(edge_end_a.sub(edge_start_a).Length)
+    except Exception:
+        FreeCAD.Console.PrintWarning(
+            f"LaserLap: Invalid L-joint seam length for '{label_a}'/'{label_b}', skipping joint.\n"
+        )
+        return
+    if edge_length_a <= 1e-9:
+        FreeCAD.Console.PrintWarning(
+            f"LaserLap: Degenerate L-joint seam for '{label_a}'/'{label_b}', skipping joint.\n"
+        )
+        return
+    try:
+        set_a, set_b = compute_complementary_finger_positions(
+            edge_length_a, joint_params
+        )
+    except Exception as e:
+        FreeCAD.Console.PrintWarning(
+            f"LaserLap: Failed to compute L-joint finger positions for "
+            f"'{label_a}'/'{label_b}': {e}\n"
+        )
+        return
+    if not set_a and not set_b:
+        FreeCAD.Console.PrintWarning(
+            f"LaserLap: Empty L-joint finger pattern for '{label_a}'/'{label_b}', skipping joint.\n"
+        )
+        return
 
     # Determine whether edges A and B traverse the same physical
     # direction.  When anti-aligned, the complementary assignment must
@@ -675,7 +700,45 @@ def _extend_face_at_edge(face, edge_start, edge_end, outward_dir, distance):
     Creates a rectangle along the edge extending outward by 'distance',
     then fuses it with the face.
     """
-    # Create extension rectangle
+    if distance <= 1e-9:
+        return face
+
+    # Wire-first path: represent the extension as one full-width knob interval
+    # along the target edge. Keep boolean fallback for unsupported topology.
+    try:
+        edge_length = edge_end.sub(edge_start).Length
+        if _ENABLE_BRICKLAYER_WIRE_CORE and edge_length > 1e-9 and _face_wire_core_safe(face):
+            params = JointParams(
+                tab_width=edge_length,
+                tab_height=float(distance),
+                neck_width=max(1e-6, edge_length),
+                clearance=0.0,
+                num_tabs=1,
+                min_tabs=1,
+                edge_margin=0.0,
+            )
+            rewritten = apply_finger_joints_to_panel(
+                face,
+                edge_start,
+                edge_end,
+                side="knob",
+                params=params,
+                finger_positions=[(0.0, float(edge_length))],
+                prefer_wire=True,
+            )
+            if (
+                rewritten is not None
+                and getattr(rewritten, "ShapeType", "") == "Face"
+                and hasattr(rewritten, "OuterWire")
+                and len(getattr(rewritten, "Wires", []) or []) == 1
+                and len(getattr(getattr(rewritten, "OuterWire", None), "Edges", []) or []) == 4
+                and float(getattr(rewritten, "Area", 0.0) or 0.0) > float(face.Area) + 1e-6
+            ):
+                return rewritten
+    except Exception:
+        pass
+
+    # Fallback: boolean fuse (legacy behavior).
     p1 = edge_start
     p2 = edge_end
     p3 = edge_end.add(_scale(outward_dir, distance))
@@ -700,8 +763,44 @@ def _cut_back_face_at_edge(face, edge_start, edge_end, outward_dir, distance):
     Creates a rectangle along the edge extending inward by 'distance',
     then subtracts it from the face.
     """
-    inward_dir = _scale(outward_dir, -1)
+    if distance <= 1e-9:
+        return face
 
+    # Wire-first path: represent inset as one full-width socket interval.
+    try:
+        edge_length = edge_end.sub(edge_start).Length
+        if _ENABLE_BRICKLAYER_WIRE_CORE and edge_length > 1e-9 and _face_wire_core_safe(face):
+            params = JointParams(
+                tab_width=edge_length,
+                tab_height=float(distance),
+                neck_width=max(1e-6, edge_length),
+                clearance=0.0,
+                num_tabs=1,
+                min_tabs=1,
+                edge_margin=0.0,
+            )
+            rewritten = apply_finger_joints_to_panel(
+                face,
+                edge_start,
+                edge_end,
+                side="socket",
+                params=params,
+                finger_positions=[(0.0, float(edge_length))],
+                prefer_wire=True,
+            )
+            if (
+                rewritten is not None
+                and getattr(rewritten, "ShapeType", "") == "Face"
+                and hasattr(rewritten, "OuterWire")
+                and len(getattr(rewritten, "Wires", []) or []) == 1
+                and len(getattr(getattr(rewritten, "OuterWire", None), "Edges", []) or []) == 4
+                and float(getattr(rewritten, "Area", 0.0) or 0.0) < float(face.Area) - 1e-6
+            ):
+                return rewritten
+    except Exception:
+        pass
+
+    inward_dir = _scale(outward_dir, -1)
     p1 = edge_start
     p2 = edge_end
     p3 = edge_end.add(_scale(inward_dir, distance))
@@ -716,6 +815,27 @@ def _cut_back_face_at_edge(face, edge_start, edge_end, outward_dir, distance):
             f"LaserLap: Failed to cut back face at edge: {e}\n"
         )
         return face
+
+
+def _face_wire_core_safe(face):
+    """Return True when a face is simple enough for conservative wire edits."""
+    if face is None:
+        return False
+    try:
+        outer = face.OuterWire if hasattr(face, "OuterWire") else face.Wires[0]
+    except Exception:
+        return False
+
+    wires = list(getattr(face, "Wires", []) or [])
+    edges = list(getattr(outer, "Edges", []) or [])
+    if len(wires) != 1:
+        return False
+    if len(edges) != 4:
+        return False
+    for edge in edges:
+        if len(getattr(edge, "Vertexes", []) or []) < 2:
+            return False
+    return True
 
 
 def _cut_slot_in_face(face, slot_center_start, slot_center_end, perp_dir,

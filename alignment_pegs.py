@@ -183,14 +183,62 @@ def cut_peg_holes(face, peg_holes):
     Returns:
         Modified Part.Face with holes cut.
     """
-    result = face
+    if face is None or not peg_holes:
+        return face
+
+    try:
+        base_outer = (
+            face.OuterWire.copy()
+            if hasattr(face, "OuterWire")
+            else face.Wires[0].copy()
+        )
+    except Exception:
+        return face
+
+    inner_wires = []
+    for w in getattr(face, "Wires", []):
+        try:
+            if w.isSame(face.OuterWire):
+                continue
+        except Exception:
+            pass
+        try:
+            inner_wires.append(w.copy())
+        except Exception:
+            inner_wires.append(w)
+
+    try:
+        result = Part.Face([base_outer] + inner_wires) if inner_wires else Part.Face(base_outer)
+    except Exception:
+        result = face
 
     for hole in peg_holes:
         try:
             hole_face = _make_rect_face(
                 hole.center, hole.width, hole.length, hole.angle
             )
-            result = result.cut(hole_face)
+            hole_wire = (
+                hole_face.OuterWire.copy()
+                if hasattr(hole_face, "OuterWire")
+                else hole_face.Wires[0].copy()
+            )
+            if not _wire_is_fully_inside_face(result, hole_wire):
+                raise ValueError("hole wire not fully inside face")
+
+            candidate_inner = list(inner_wires)
+            candidate_inner.append(hole_wire)
+            candidate = Part.Face([base_outer] + candidate_inner)
+            if float(candidate.Area) >= float(result.Area) - 1e-6:
+                # Inner-wire orientation must be opposite the outer boundary.
+                # Try flipping once before rejecting this hole.
+                hole_wire.reverse()
+                candidate_inner[-1] = hole_wire
+                candidate = Part.Face([base_outer] + candidate_inner)
+                if float(candidate.Area) >= float(result.Area) - 1e-6:
+                    raise ValueError("hole subtraction did not reduce area")
+
+            result = candidate
+            inner_wires = candidate_inner
         except Exception as e:
             FreeCAD.Console.PrintWarning(
                 f"LaserLap: Failed to cut peg hole at "
@@ -290,6 +338,44 @@ def _make_rect_face(center, width, length, angle=0):
 
     wire = Part.makePolygon(points)
     return Part.Face(wire)
+
+
+def _wire_is_fully_inside_face(face, wire, tol=0.02):
+    """Return True when all wire vertices/midpoints lie on or inside the face."""
+    if face is None or wire is None or not getattr(wire, "Edges", None):
+        return False
+
+    sample_points = []
+    try:
+        sample_points.extend(v.Point for v in wire.Vertexes)
+    except Exception:
+        return False
+
+    for edge in wire.Edges:
+        try:
+            t0, t1 = edge.ParameterRange
+            sample_points.append(edge.valueAt((t0 + t1) * 0.5))
+        except Exception:
+            try:
+                sv = edge.Vertexes[0].Point
+                ev = edge.Vertexes[-1].Point
+                sample_points.append(
+                    FreeCAD.Vector(
+                        (sv.x + ev.x) * 0.5,
+                        (sv.y + ev.y) * 0.5,
+                        (sv.z + ev.z) * 0.5,
+                    )
+                )
+            except Exception:
+                continue
+
+    for pt in sample_points:
+        try:
+            if not face.isInside(pt, tol, True):
+                return False
+        except Exception:
+            return False
+    return True
 
 
 def _format_mm_value(value):

@@ -41,6 +41,182 @@ _NUMBER_FONT_WIRE_CACHE_MAX = 256
 _NUMBER_PLACEMENT_HINT_CACHE_MAX = 2048
 
 
+def _debug_log_candidate_paths():
+    """Return candidate log-file paths for pipeline exception traces."""
+    candidates = []
+
+    try:
+        base_dir = str(FreeCAD.getUserAppDataDir() or "").strip()
+    except Exception:
+        base_dir = ""
+    if base_dir:
+        candidates.append(os.path.join(base_dir, "LaserLap", "logs", "laserlap_debug.log"))
+
+    candidates.append(
+        os.path.join(os.path.dirname(__file__), "logs", "laserlap_debug.log")
+    )
+
+    try:
+        import tempfile
+        candidates.append(
+            os.path.join(tempfile.gettempdir(), "LaserLap", "logs", "laserlap_debug.log")
+        )
+    except Exception:
+        pass
+
+    seen = set()
+    ordered = []
+    for path in candidates:
+        norm = os.path.normcase(os.path.normpath(path))
+        if norm in seen:
+            continue
+        seen.add(norm)
+        ordered.append(path)
+    return ordered
+
+
+def _append_debug_log(context, traceback_text):
+    """Append one traceback record to the first writable debug-log path."""
+    from datetime import datetime
+
+    for log_path in _debug_log_candidate_paths():
+        try:
+            os.makedirs(os.path.dirname(log_path), exist_ok=True)
+            with open(log_path, "a", encoding="utf-8") as handle:
+                handle.write(f"[{datetime.now().isoformat(timespec='seconds')}] {context}\n")
+                handle.write((traceback_text or "").rstrip())
+                handle.write("\n\n")
+            return log_path
+        except Exception:
+            continue
+    return None
+
+
+def _report_exception_with_traceback(context):
+    """Print traceback to console and persist it to disk for debugging."""
+    import traceback
+
+    trace = traceback.format_exc()
+    log_path = _append_debug_log(context, trace)
+    FreeCAD.Console.PrintError(f"LaserLap: {context}.\n{trace}\n")
+    if log_path:
+        FreeCAD.Console.PrintError(
+            f"LaserLap: Debug log written to {log_path}\n"
+        )
+    else:
+        FreeCAD.Console.PrintError(
+            "LaserLap: Failed to write debug log to disk.\n"
+        )
+
+
+class _PipelineProgress:
+    """Best-effort GUI progress indicator for long-running pipeline phases."""
+
+    def __init__(self):
+        self._indicator = None
+        self._active = False
+        self._dialog = None
+        self._current = 0
+        self._total = 0
+
+    def _pump_gui(self):
+        if not bool(getattr(FreeCAD, "GuiUp", False)):
+            return
+        try:
+            import FreeCADGui  # type: ignore
+            FreeCADGui.updateGui()
+        except Exception:
+            pass
+        try:
+            from PySide import QtWidgets  # type: ignore
+            app = QtWidgets.QApplication.instance()
+            if app is not None:
+                app.processEvents()
+        except Exception:
+            pass
+
+    def start(self, message, total_steps):
+        if not bool(getattr(FreeCAD, "GuiUp", False)):
+            return
+        try:
+            total = max(1, int(total_steps))
+        except Exception:
+            total = 1
+        self._current = 0
+        self._total = total
+        try:
+            self._indicator = FreeCAD.Base.ProgressIndicator()
+            self._indicator.start(str(message or "LaserLap"), total)
+            self._active = True
+        except Exception:
+            self._indicator = None
+            self._active = False
+        try:
+            from PySide import QtWidgets, QtCore  # type: ignore
+            parent = None
+            try:
+                import FreeCADGui  # type: ignore
+                parent = FreeCADGui.getMainWindow()
+            except Exception:
+                parent = None
+            self._dialog = QtWidgets.QProgressDialog(
+                str(message or "LaserLap"),
+                "",
+                0,
+                total,
+                parent,
+            )
+            self._dialog.setWindowModality(QtCore.Qt.NonModal)
+            self._dialog.setMinimumDuration(0)
+            self._dialog.setCancelButton(None)
+            self._dialog.setAutoClose(True)
+            self._dialog.setAutoReset(True)
+            self._dialog.setValue(0)
+            self._dialog.show()
+        except Exception:
+            self._dialog = None
+        self._pump_gui()
+
+    def advance(self, steps=1, message=None):
+        if not self._active or self._indicator is None:
+            return
+        try:
+            count = max(1, int(steps))
+        except Exception:
+            count = 1
+        for _ in range(count):
+            try:
+                self._indicator.next()
+            except Exception:
+                break
+        self._current = min(self._total, self._current + count)
+        if self._dialog is not None:
+            try:
+                if message:
+                    self._dialog.setLabelText(str(message))
+                self._dialog.setValue(int(self._current))
+            except Exception:
+                pass
+        self._pump_gui()
+
+    def stop(self):
+        if self._dialog is not None:
+            try:
+                self._dialog.setValue(int(self._total))
+                self._dialog.close()
+            except Exception:
+                pass
+            self._dialog = None
+        if self._active and self._indicator is not None:
+            try:
+                self._indicator.stop()
+            except Exception:
+                pass
+        self._active = False
+        self._indicator = None
+        self._pump_gui()
+
+
 # ---------------------------------------------------------------------------
 # FeaturePython object
 # ---------------------------------------------------------------------------
@@ -228,6 +404,10 @@ class LaserLapFeature:
             "Export per-layer plate SVGs sized to the cutting envelope"
         ).ExportLayerPlates = True
         obj.addProperty(
+            "App::PropertyFloat", "NestingAggressiveness", "Output Layout",
+            "0 = keep panels separate on plates, 1 = aggressively mix panels while nesting"
+        ).NestingAggressiveness = 1.0
+        obj.addProperty(
             "App::PropertyBool", "PreviewFullSolids", "Preview",
             "Assembly preview builds full-thickness solids (slower)"
         ).PreviewFullSolids = True
@@ -254,6 +434,19 @@ class LaserLapFeature:
         obj.setPropertyStatus("JointSummary", "ReadOnly")
 
     def execute(self, obj):
+        """Run the full LaserLap pipeline and persist failures with traceback."""
+        progress = _PipelineProgress()
+        estimated_steps = 6 + max(1, len(list(getattr(obj, "Sources", []) or [])))
+        progress.start("LaserLap: Building panels...", estimated_steps)
+        try:
+            self._execute_pipeline(obj, progress=progress)
+        except Exception:
+            _report_exception_with_traceback("Pipeline execute failed")
+            raise
+        finally:
+            progress.stop()
+
+    def _execute_pipeline(self, obj, progress=None):
         """
         Run the full LaserLap pipeline.
 
@@ -292,6 +485,11 @@ class LaserLapFeature:
                 "App::PropertyBool", "ExportLayerPlates", "Output Layout",
                 "Export per-layer plate SVGs sized to the cutting envelope"
             ).ExportLayerPlates = True
+        if not hasattr(obj, "NestingAggressiveness"):
+            obj.addProperty(
+                "App::PropertyFloat", "NestingAggressiveness", "Output Layout",
+                "0 = keep panels separate on plates, 1 = aggressively mix panels while nesting"
+            ).NestingAggressiveness = 1.0
         if not hasattr(obj, "PreviewFullSolids"):
             obj.addProperty(
                 "App::PropertyBool", "PreviewFullSolids", "Preview",
@@ -377,6 +575,8 @@ class LaserLapFeature:
             FreeCAD.Console.PrintMessage("LaserLap: Engrave labels = full text\n")
         else:
             FreeCAD.Console.PrintMessage("LaserLap: Engrave labels = none\n")
+        if progress is not None:
+            progress.advance(message="LaserLap: Extracting panels...")
 
         # 1. Extract panels
         panels, warnings = extract_panels(obj.Sources, material_thickness)
@@ -390,12 +590,16 @@ class LaserLapFeature:
         FreeCAD.Console.PrintMessage(
             f"LaserLap: Extracted {len(panels)} panels\n"
         )
+        if progress is not None:
+            progress.advance(message="LaserLap: Detecting joints...")
 
         # 2. Detect overlaps
         joint_graph = detect_overlaps(obj.Sources)
         joint_summary = _build_joint_summary(joint_graph)
         obj.JointSummary = joint_summary
         FreeCAD.Console.PrintMessage(f"LaserLap: {joint_summary}\n")
+        if progress is not None:
+            progress.advance(message="LaserLap: Applying bricklaying...")
 
         # 3. Assign layer roles
         layer_roles = assign_layer_roles(joint_graph)
@@ -420,6 +624,8 @@ class LaserLapFeature:
         FreeCAD.Console.PrintMessage(
             "LaserLap: Bricklaying joint modifications applied\n"
         )
+        if progress is not None:
+            progress.advance(message="LaserLap: Planning/splitting panels...")
         fit_warnings = _validate_corner_joint_fit(
             panels,
             joint_graph,
@@ -565,7 +771,8 @@ class LaserLapFeature:
                 )
                 panel_plans = {}
 
-        for prep in prepared_panels:
+        panel_work_items = []
+        for panel_idx, prep in enumerate(prepared_panels):
             panel = prep["panel"]
             layer_outlines = prep["layer_outlines"]
             plan = panel_plans.get(panel.label)
@@ -582,174 +789,102 @@ class LaserLapFeature:
                     peg_safe_boundary,
                 )
                 panel_plans[panel.label] = plan
+            panel_work_items.append((panel_idx, panel, layer_outlines, plan))
 
-            base_splits = plan["base_splits"]
-            splits_by_layer = plan["splits_by_layer"]
-            for sw in plan["stagger_warnings"]:
-                FreeCAD.Console.PrintWarning(f"LaserLap: {panel.label}: {sw}\n")
-            panel_peg_holes = plan["panel_peg_holes"]
+        panel_results = {}
+        if worker_count > 1 and panel_work_items:
+            FreeCAD.Console.PrintMessage(
+                f"LaserLap: Parallel panel processing with {worker_count} worker(s)\n"
+            )
+            try:
+                with ThreadPoolExecutor(max_workers=worker_count) as executor:
+                    futures = {}
+                    for panel_idx, panel, layer_outlines, plan in panel_work_items:
+                        fut = executor.submit(
+                            _process_panel_geometry_output,
+                            panel,
+                            layer_outlines,
+                            plan,
+                            split_params,
+                            kerf,
+                            peg_kerf,
+                            peg_params,
+                            material_thickness,
+                            peg_safe_boundary,
+                        )
+                        futures[fut] = panel_idx
+                    for fut in as_completed(futures):
+                        panel_results[futures[fut]] = fut.result()
+            except Exception as e:
+                FreeCAD.Console.PrintWarning(
+                    f"LaserLap: Parallel panel processing disabled ({e}); "
+                    "falling back to sequential processing.\n"
+                )
+                panel_results = {}
 
-            prepared_layers = []
-            panel_tile_wires = []
-            for layer_idx, layer_outline in enumerate(layer_outlines):
-                # Get staggered splits for this layer
-                layer_splits = splits_by_layer.get(layer_idx, base_splits)
-
-                # Split the layer
-                sub_panels = split_layer_outline(
-                    layer_outline, layer_splits,
-                    panel.width, panel.height,
+        if not panel_results and panel_work_items:
+            for panel_idx, panel, layer_outlines, plan in panel_work_items:
+                panel_results[panel_idx] = _process_panel_geometry_output(
+                    panel,
+                    layer_outlines,
+                    plan,
+                    split_params,
+                    kerf,
+                    peg_kerf,
+                    peg_params,
+                    material_thickness,
+                    peg_safe_boundary,
                 )
 
-                prepared_sub_panels = []
-                for sp in sub_panels:
-                    face = sp.face
+        for panel_idx, panel, _layer_outlines, _plan in panel_work_items:
+            result = panel_results.get(panel_idx)
+            if result is None:
+                continue
 
-                    # Normalise after split (cut() returns Shell)
-                    face = _unify_coplanar_faces(face)
+            panel_label = str(result.get("panel_label", panel.label) or panel.label)
+            for sw in result.get("stagger_warnings", []) or []:
+                FreeCAD.Console.PrintWarning(f"LaserLap: {panel_label}: {sw}\n")
 
-                    # Apply finger joints at split seam edges.
-                    # Use material_thickness as tab_height so the finger
-                    # fits the mating panel and stays within the envelope.
-                    for edge_start, edge_end in sp.split_edges:
-                        seam_key = _canonical_split_seam(edge_start, edge_end)
-                        if seam_key is None:
-                            seam_side = "knob" if sp.piece_index % 2 == 0 else "socket"
-                        else:
-                            seam_side = _split_edge_joint_side(sp, seam_key)
-                        face = apply_finger_joints_to_panel(
-                            face, edge_start, edge_end,
-                            side=seam_side,
-                            params=split_params,
-                        )
+            ambiguous_peg_assignments += int(result.get("ambiguous_peg_assignments", 0) or 0)
+            tile_edge_rejections += int(result.get("tile_edge_rejections", 0) or 0)
 
-                    # Merge finger-joint faces into the outer boundary so
-                    # that kerf compensation sees a single outer wire.
-                    face = _unify_coplanar_faces(face)
+            panel_output_shapes = list(result.get("output_shapes", []) or [])
+            panel_peg_pieces = list(result.get("peg_pieces", []) or [])
 
-                    if peg_safe_boundary > 1e-9:
-                        for wire in getattr(face, "Wires", []) or []:
-                            if wire and getattr(wire, "Edges", None):
-                                try:
-                                    panel_tile_wires.append(wire.copy())
-                                except Exception:
-                                    panel_tile_wires.append(wire)
+            for rec in panel_output_shapes:
+                face = rec.get("face")
+                if face is None:
+                    continue
+                label_text = str(rec.get("label", "") or "")
+                layer_idx = int(rec.get("layer_index", 0) or 0)
+                piece_letter = str(rec.get("piece_letter", "") or "")
 
-                    prepared_sub_panels.append({
-                        "sub_panel": sp,
-                        "face": face,
-                    })
+                piece_number = total_pieces + 1
+                rec["piece_number"] = piece_number
+                all_output_shapes.append(rec)
+                total_pieces += 1
 
-                prepared_layers.append({
-                    "layer_index": layer_idx,
-                    "sub_panels": prepared_sub_panels,
-                })
-
-            filtered_panel_peg_holes = panel_peg_holes
-            if panel_peg_holes and peg_safe_boundary > 1e-9 and panel_tile_wires:
-                tile_edge_shape = _shape_from_wires(panel_tile_wires)
-                if tile_edge_shape is not None:
-                    filtered_panel_peg_holes = []
-                    for ph in panel_peg_holes:
-                        if _peg_hole_clear_of_tile_edges(
-                            ph, tile_edge_shape, peg_safe_boundary
-                        ):
-                            filtered_panel_peg_holes.append(ph)
-                        else:
-                            tile_edge_rejections += 1
-
-            for layer_data in prepared_layers:
-                layer_idx = layer_data["layer_index"]
-                prepared_sub_panels = layer_data["sub_panels"]
-
-                peg_holes_by_piece = {}
-                if filtered_panel_peg_holes and prepared_sub_panels:
-                    peg_holes_by_piece, ambiguous_count = _assign_peg_holes_to_subpanels(
-                        [rec["face"] for rec in prepared_sub_panels],
-                        filtered_panel_peg_holes,
-                        safe_boundary=peg_safe_boundary,
+                if engrave_label_mode == "numbers":
+                    index_wires = _generate_piece_index_wires(
+                        piece_number, face, label_params,
+                        avoid_wires=None,
+                        mirror_x=number_mirror,
+                        placement_mode=number_placement_mode,
                     )
-                    ambiguous_peg_assignments += int(ambiguous_count)
+                    if index_wires:
+                        all_label_wires.append((f"{label_text}_Label", index_wires))
+                elif engrave_label_mode == "full":
+                    label = generate_label(
+                        panel_label, layer_idx, piece_letter,
+                        face, label_params,
+                    )
+                    if label and label.wires:
+                        all_label_wires.append((f"{label_text}_Label", label.wires))
 
-                for piece_idx, rec in enumerate(prepared_sub_panels):
-                    sp = rec["sub_panel"]
-                    face = rec["face"]
-                    peg_holes = list(peg_holes_by_piece.get(piece_idx, [])) if peg_holes_by_piece else []
-                    if peg_holes:
-                        face = cut_peg_holes(face, peg_holes)
+            all_peg_pieces.extend(panel_peg_pieces)
 
-                    # Final normalisation before kerf (cut() may
-                    # return Shell/Compound after peg holes).
-                    face = _unify_coplanar_faces(face)
-                    nominal_brep = ""
-                    try:
-                        nominal_brep = face.exportBrepToString()
-                    except Exception:
-                        nominal_brep = ""
-
-                    # Kerf compensation
-                    # Use a dedicated peg kerf for inner peg holes when present.
-                    if kerf > 0 or (peg_holes and peg_kerf > 0):
-                        inner_kerf = peg_kerf if peg_holes else kerf
-                        face = apply_kerf_compensation(
-                            face,
-                            kerf,
-                            inner_kerf_width=inner_kerf,
-                        )
-
-                    # Store output shape
-                    piece_letter = sp.piece_letter if len(prepared_sub_panels) > 1 else ""
-                    label_text = f"{panel.label}-L{layer_idx + 1}"
-                    if piece_letter:
-                        label_text += f"-{piece_letter}"
-
-                    piece_number = total_pieces + 1
-
-                    all_output_shapes.append({
-                        "label": label_text,
-                        "face": face,
-                        "nominal_brep": nominal_brep,
-                        "panel_label": panel.label,
-                        "source_body_name": str(getattr(getattr(panel, "body", None), "Name", "") or ""),
-                        "layer_index": layer_idx,
-                        "piece_letter": piece_letter,
-                        "piece_number": piece_number,
-                        "offset_x": float(getattr(sp, "offset_x", 0.0)),
-                        "offset_y": float(getattr(sp, "offset_y", 0.0)),
-                        "piece_width": float(getattr(sp, "width", face.BoundBox.XLength)),
-                        "piece_height": float(getattr(sp, "height", face.BoundBox.YLength)),
-                    })
-                    total_pieces += 1
-
-                    # Accumulate peg pieces for this sub-panel
-                    if peg_holes:
-                        pegs = generate_peg_pieces(
-                            peg_holes, peg_params,
-                            panel.layer_count, material_thickness
-                        )
-                        if peg_kerf > 0:
-                            for peg in pegs:
-                                if peg.face:
-                                    peg.face = compensate_peg_piece(peg.face, peg_kerf)
-                        all_peg_pieces.extend(pegs)
-
-                    # Generate label
-                    if engrave_label_mode == "numbers":
-                        index_wires = _generate_piece_index_wires(
-                            piece_number, face, label_params,
-                            avoid_wires=None,
-                            mirror_x=number_mirror,
-                            placement_mode=number_placement_mode,
-                        )
-                        if index_wires:
-                            all_label_wires.append((f"{label_text}_Label", index_wires))
-                    elif engrave_label_mode == "full":
-                        label = generate_label(
-                            panel.label, layer_idx, piece_letter,
-                            face, label_params,
-                        )
-                        if label and label.wires:
-                            all_label_wires.append((f"{label_text}_Label", label.wires))
+            if progress is not None:
+                progress.advance(message=f"LaserLap: Processing panel {panel_label}...")
 
         if ambiguous_peg_assignments > 0:
             FreeCAD.Console.PrintWarning(
@@ -776,12 +911,21 @@ class LaserLapFeature:
 
         # 11. Create output shapes in the document
         piece_gap = max(0.0, float(getattr(obj, "PieceGap", 2.0)))
+        nesting_aggressiveness = max(
+            0.0,
+            min(1.0, float(getattr(obj, "NestingAggressiveness", 1.0))),
+        )
         _create_output_objects(
             obj, all_output_shapes, all_label_wires,
             all_peg_pieces, generate_all_pegs,
             piece_gap=piece_gap,
+            nesting_aggressiveness=nesting_aggressiveness,
         )
+        if progress is not None:
+            progress.advance(message="LaserLap: Building assembly preview...")
         preview_count = _auto_rebuild_default_assembly_preview(obj)
+        if progress is not None:
+            progress.advance(message="LaserLap: Finalizing...")
 
         obj.TotalPieces = total_pieces
         obj.TotalPegs = len(all_peg_pieces)
@@ -868,7 +1012,13 @@ def makeLaserLap(sources=None):
     if sources:
         obj.Sources = sources
 
-    doc.recompute()
+    try:
+        doc.recompute()
+    except Exception:
+        _report_exception_with_traceback(
+            "Recompute failed while creating feature"
+        )
+        raise
     return obj
 
 
@@ -1007,6 +1157,156 @@ def _build_panel_processing_plan(panel, envelope, split_tab_height, split_densit
         "splits_by_layer": splits_by_layer,
         "stagger_warnings": stagger_warnings,
         "panel_peg_holes": panel_peg_holes,
+    }
+
+
+def _process_panel_geometry_output(panel, layer_outlines, plan, split_params,
+                                   kerf, peg_kerf, peg_params, material_thickness,
+                                   peg_safe_boundary=0.0):
+    """Build kerf/peg-ready piece geometry for one panel."""
+    base_splits = plan["base_splits"]
+    splits_by_layer = plan["splits_by_layer"]
+    panel_peg_holes = list(plan.get("panel_peg_holes", []) or [])
+
+    prepared_layers = []
+    panel_tile_wires = []
+
+    for layer_idx, layer_outline in enumerate(layer_outlines):
+        layer_splits = splits_by_layer.get(layer_idx, base_splits)
+        sub_panels = split_layer_outline(
+            layer_outline, layer_splits,
+            panel.width, panel.height,
+        )
+
+        prepared_sub_panels = []
+        for sp in sub_panels:
+            face = sp.face
+            face = _unify_coplanar_faces(face)
+
+            for edge_start, edge_end in sp.split_edges:
+                seam_key = _canonical_split_seam(edge_start, edge_end)
+                if seam_key is None:
+                    seam_side = "knob" if sp.piece_index % 2 == 0 else "socket"
+                else:
+                    seam_side = _split_edge_joint_side(sp, seam_key)
+                face = apply_finger_joints_to_panel(
+                    face, edge_start, edge_end,
+                    side=seam_side,
+                    params=split_params,
+                    prefer_wire=(seam_side == "knob" and len(sp.split_edges) == 1),
+                )
+
+            face = _unify_coplanar_faces(face)
+
+            if peg_safe_boundary > 1e-9:
+                for wire in getattr(face, "Wires", []) or []:
+                    if wire and getattr(wire, "Edges", None):
+                        try:
+                            panel_tile_wires.append(wire.copy())
+                        except Exception:
+                            panel_tile_wires.append(wire)
+
+            prepared_sub_panels.append({
+                "sub_panel": sp,
+                "face": face,
+            })
+
+        prepared_layers.append({
+            "layer_index": layer_idx,
+            "sub_panels": prepared_sub_panels,
+        })
+
+    tile_edge_rejections = 0
+    filtered_panel_peg_holes = panel_peg_holes
+    if panel_peg_holes and peg_safe_boundary > 1e-9 and panel_tile_wires:
+        tile_edge_shape = _shape_from_wires(panel_tile_wires)
+        if tile_edge_shape is not None:
+            filtered_panel_peg_holes = []
+            for ph in panel_peg_holes:
+                if _peg_hole_clear_of_tile_edges(
+                    ph, tile_edge_shape, peg_safe_boundary
+                ):
+                    filtered_panel_peg_holes.append(ph)
+                else:
+                    tile_edge_rejections += 1
+
+    output_shapes = []
+    peg_pieces = []
+    ambiguous_peg_assignments = 0
+
+    for layer_data in prepared_layers:
+        layer_idx = layer_data["layer_index"]
+        prepared_sub_panels = layer_data["sub_panels"]
+
+        peg_holes_by_piece = {}
+        if filtered_panel_peg_holes and prepared_sub_panels:
+            peg_holes_by_piece, ambiguous_count = _assign_peg_holes_to_subpanels(
+                [rec["face"] for rec in prepared_sub_panels],
+                filtered_panel_peg_holes,
+                safe_boundary=peg_safe_boundary,
+            )
+            ambiguous_peg_assignments += int(ambiguous_count)
+
+        for piece_idx, rec in enumerate(prepared_sub_panels):
+            sp = rec["sub_panel"]
+            face = rec["face"]
+            peg_holes = list(peg_holes_by_piece.get(piece_idx, [])) if peg_holes_by_piece else []
+            if peg_holes:
+                face = cut_peg_holes(face, peg_holes)
+
+            face = _unify_coplanar_faces(face)
+            nominal_brep = ""
+            try:
+                nominal_brep = face.exportBrepToString()
+            except Exception:
+                nominal_brep = ""
+
+            if kerf > 0 or (peg_holes and peg_kerf > 0):
+                inner_kerf = peg_kerf if peg_holes else kerf
+                face = apply_kerf_compensation(
+                    face,
+                    kerf,
+                    inner_kerf_width=inner_kerf,
+                )
+
+            piece_letter = sp.piece_letter if len(prepared_sub_panels) > 1 else ""
+            label_text = f"{panel.label}-L{layer_idx + 1}"
+            if piece_letter:
+                label_text += f"-{piece_letter}"
+
+            output_shapes.append({
+                "label": label_text,
+                "face": face,
+                "nominal_brep": nominal_brep,
+                "panel_label": panel.label,
+                "source_body_name": str(getattr(getattr(panel, "body", None), "Name", "") or ""),
+                "layer_index": layer_idx,
+                "piece_letter": piece_letter,
+                "piece_number": 0,
+                "offset_x": float(getattr(sp, "offset_x", 0.0)),
+                "offset_y": float(getattr(sp, "offset_y", 0.0)),
+                "piece_width": float(getattr(sp, "width", face.BoundBox.XLength)),
+                "piece_height": float(getattr(sp, "height", face.BoundBox.YLength)),
+            })
+
+            if peg_holes:
+                pegs = generate_peg_pieces(
+                    peg_holes, peg_params,
+                    panel.layer_count, material_thickness
+                )
+                if peg_kerf > 0:
+                    for peg in pegs:
+                        if peg.face:
+                            peg.face = compensate_peg_piece(peg.face, peg_kerf)
+                peg_pieces.extend(pegs)
+
+    return {
+        "panel_label": str(getattr(panel, "label", "") or ""),
+        "stagger_warnings": list(plan.get("stagger_warnings", []) or []),
+        "output_shapes": output_shapes,
+        "peg_pieces": peg_pieces,
+        "ambiguous_peg_assignments": int(ambiguous_peg_assignments),
+        "tile_edge_rejections": int(tile_edge_rejections),
     }
 
 
@@ -1706,6 +2006,13 @@ def _overlay_base_label(label_text):
     for suffix in ("_Label", "_Guide"):
         if label_text.endswith(suffix):
             return label_text[:-len(suffix)]
+        idx = label_text.rfind(suffix)
+        if idx >= 0:
+            tail = label_text[idx + len(suffix):]
+            if tail.isdigit():
+                return label_text[:idx]
+            if tail.startswith("_") and tail[1:].isdigit():
+                return label_text[:idx]
     return label_text
 
 
@@ -2372,20 +2679,21 @@ def _build_joint_summary(joint_graph):
 
 
 def _create_output_objects(parent_obj, output_shapes, label_wires, peg_pieces,
-                           generate_all_pegs=True, piece_gap=2.0):
+                           generate_all_pegs=True, piece_gap=2.0,
+                           nesting_aggressiveness=1.0):
     """
     Create output document objects as children of the LaserLap feature.
 
-    Lays out pieces in per-layer grids.  Inside each layer, pieces from the
-    same panel are positioned close to their assembled-relative locations, with
-    a small additional seam gap so split edges remain human-readable.
+    Lays out pieces in per-layer nested plate previews so users can inspect and
+    approve nesting before export. NestingAggressiveness controls panel mixing
+    while packing (0 = keep panels separate, 1 = aggressively mix).
 
     If generate_all_pegs is True, each peg is output as its own shape.
     Otherwise, pegs are grouped by size and one instance is labeled with the count.
     """
     doc = parent_obj.Document
     PANEL_SEAM_GAP = max(0.0, float(piece_gap))  # split-tile separation (mm)
-    SPACING = max(12.0, PANEL_SEAM_GAP * 2.0)  # gap between panel blocks
+    SPACING = max(12.0, PANEL_SEAM_GAP * 2.0)  # gap between preview plates
     LAYER_SPACING = max(30.0, PANEL_SEAM_GAP * 5.0)  # vertical gap per layer
 
     # Remove old output objects (simple approach: delete children with our prefix)
@@ -2480,54 +2788,161 @@ def _create_output_objects(parent_obj, output_shapes, label_wires, peg_pieces,
                 "_top_extra": 0.0,
             })
 
-    # Arrange by layer grid.
-    # Each row fills left-to-right; when a row exceeds a reasonable width, wrap.
+    # Arrange by nested plate layout so in-document preview mirrors export nesting.
     MAX_ROW_WIDTH = 1200.0  # mm before wrapping to next row
+    plate_w = max(50.0, float(getattr(parent_obj, "EnvelopeWidth", 300.0)))
+    plate_h = max(50.0, float(getattr(parent_obj, "EnvelopeHeight", 300.0)))
+    plate_margin = max(0.0, float(getattr(parent_obj, "EnvelopeMargin", 5.0)))
+    usable_w = max(1.0, plate_w - (2.0 * plate_margin))
+    usable_h = max(1.0, plate_h - (2.0 * plate_margin))
+    nesting_scale = max(0.0, min(1.0, float(nesting_aggressiveness)))
+
+    try:
+        from laserlap_export import _pack_into_plates as _pack_layer_plates
+    except Exception as e:
+        _pack_layer_plates = None
+        FreeCAD.Console.PrintWarning(
+            f"LaserLap: Nested preview packer unavailable ({e}); falling back to one-piece plates.\n"
+        )
+
     cursor_x = 0.0
     cursor_y = 0.0
     row_height = 0.0
-
     placed_label_bases = set()
+    nested_peg_records = []
+    if generate_all_pegs:
+        for idx, peg in enumerate(peg_pieces):
+            face = getattr(peg, "face", None)
+            if face is None:
+                continue
+            nested_peg_records.append({
+                "label": f"{peg.label}_{idx + 1}",
+                "face": face,
+                "is_peg": True,
+            })
+    else:
+        peg_groups = {}
+        for peg in peg_pieces:
+            if peg.label not in peg_groups:
+                peg_groups[peg.label] = {"count": 0, "face": peg.face}
+            peg_groups[peg.label]["count"] += 1
+        for peg_label, info in peg_groups.items():
+            face = info.get("face")
+            if face is None:
+                continue
+            nested_peg_records.append({
+                "label": f"{peg_label}_x{info['count']}",
+                "face": face,
+                "is_peg": True,
+            })
 
     layers = sorted({max(0, int(rec["layer_index"])) for rec in norm_shapes})
+    first_layer_idx = layers[0] if layers else 0
+    if not layers and nested_peg_records:
+        layers = [first_layer_idx]
     for layer_idx in layers:
         layer_shapes = [rec for rec in norm_shapes if max(0, int(rec["layer_index"])) == layer_idx]
-        if not layer_shapes:
+
+        pack_records = []
+        for rec in layer_shapes:
+            face = rec.get("face")
+            if face is None:
+                continue
+            bb = face.BoundBox
+            w = float(bb.XLength)
+            h = float(bb.YLength)
+            if w <= 0.0 or h <= 0.0:
+                continue
+            pack_records.append({
+                "width": w,
+                "height": h,
+                "panel": str(rec.get("panel_label", "") or ""),
+                "rec": rec,
+            })
+
+        if nested_peg_records and layer_idx == first_layer_idx:
+            for rec in nested_peg_records:
+                face = rec.get("face")
+                if face is None:
+                    continue
+                bb = face.BoundBox
+                w = float(bb.XLength)
+                h = float(bb.YLength)
+                if w <= 0.0 or h <= 0.0:
+                    continue
+                pack_records.append({
+                    "width": w,
+                    "height": h,
+                    "panel": "__Pegs__",
+                    "rec": rec,
+                })
+
+        if not pack_records:
             continue
 
-        panels = {}
-        for rec in layer_shapes:
-            panels.setdefault(rec["panel_label"], []).append(rec)
+        if _pack_layer_plates is not None:
+            layer_plates = _pack_layer_plates(
+                pack_records,
+                usable_w,
+                usable_h,
+                PANEL_SEAM_GAP,
+                nesting_aggressiveness=nesting_scale,
+            )
+        else:
+            layer_plates = [
+                {
+                    "placements": [{"record": rec, "x": 0.0, "y": 0.0}],
+                    "cursor_x": 0.0,
+                    "cursor_y": 0.0,
+                    "row_height": 0.0,
+                }
+                for rec in pack_records
+            ]
 
-        for panel_label in sorted(panels.keys()):
-            pieces = panels[panel_label]
-            panel_bounds = _panel_group_bounds(pieces, PANEL_SEAM_GAP)
-            panel_block_w = panel_bounds["width"]
-            panel_block_h = panel_bounds["height"]
+        if not layer_plates:
+            continue
 
-            if cursor_x > 0 and cursor_x + panel_block_w > MAX_ROW_WIDTH:
+        for plate in layer_plates:
+            if cursor_x > 0 and cursor_x + plate_w > MAX_ROW_WIDTH:
                 cursor_x = 0.0
                 cursor_y -= row_height + SPACING
                 row_height = 0.0
 
-            panel_origin_x = cursor_x
-            panel_top_y = cursor_y
+            plate_top_y = cursor_y
+            for placement in list(plate.get("placements", []) or []):
+                packed_rec = placement.get("record", {})
+                rec = packed_rec.get("rec", packed_rec)
+                if not isinstance(rec, dict):
+                    continue
 
-            for rec in pieces:
-                label_text = rec["label"]
-                face = rec["face"]
+                label_text = str(rec.get("label", "") or "")
+                face = rec.get("face")
+                if not label_text or face is None:
+                    continue
                 bb = face.BoundBox
 
-                target = _piece_target_position(
-                    rec,
-                    panel_bounds,
-                    panel_origin_x,
-                    panel_top_y,
-                    PANEL_SEAM_GAP,
-                )
+                packed_x = float(placement.get("x", 0.0) or 0.0)
+                packed_y = float(placement.get("y", 0.0) or 0.0)
+                packed_h = float(packed_rec.get("height", bb.YLength) or bb.YLength)
 
-                dx = target[0] - bb.XMin
-                dy = target[1] - bb.YMax
+                target_left = cursor_x + plate_margin + packed_x
+                target_bottom = plate_top_y - plate_margin - packed_y - packed_h
+                dx = target_left - bb.XMin
+                dy = target_bottom - bb.YMin
+
+                if bool(rec.get("is_peg", False)):
+                    try:
+                        moved_face = face.copy()
+                        moved_face.translate(FreeCAD.Vector(dx, dy, 0))
+                        peg_obj = doc.addObject("Part::Feature", f"LL_{label_text}")
+                        peg_obj.Label = f"LL_{label_text}"
+                        peg_obj.Shape = moved_face
+                        _attach_to_layout_group(peg_obj)
+                    except Exception as e:
+                        FreeCAD.Console.PrintWarning(
+                            f"LaserLap: Failed to create peg '{label_text}': {e}\n"
+                        )
+                    continue
 
                 try:
                     moved_face = face.copy()
@@ -2604,6 +3019,22 @@ def _create_output_objects(parent_obj, output_shapes, label_wires, peg_pieces,
                                 overlay_obj = doc.addObject("Part::Feature", obj_name)
                                 overlay_obj.Label = obj_name
                                 overlay_obj.Shape = moved_overlay
+                                overlay_obj.addProperty(
+                                    "App::PropertyString", "SourcePieceLabel", "LaserLap",
+                                    "Owning cut-piece label for this overlay"
+                                ).SourcePieceLabel = str(label_text)
+                                overlay_obj.addProperty(
+                                    "App::PropertyString", "SourcePanelLabel", "LaserLap",
+                                    "Owning source panel label for this overlay"
+                                ).SourcePanelLabel = str(rec.get("panel_label", ""))
+                                overlay_obj.addProperty(
+                                    "App::PropertyInteger", "SourceLayerIndex", "LaserLap",
+                                    "Owning source layer index for this overlay"
+                                ).SourceLayerIndex = int(rec.get("layer_index", 0))
+                                overlay_obj.addProperty(
+                                    "App::PropertyString", "SourceFeatureName", "LaserLap",
+                                    "Owning LaserLap feature object name"
+                                ).SourceFeatureName = str(getattr(parent_obj, "Name", "") or "")
                                 _attach_to_layout_group(overlay_obj)
                                 placed_label_bases.add(label_text)
                         except Exception as e:
@@ -2611,8 +3042,8 @@ def _create_output_objects(parent_obj, output_shapes, label_wires, peg_pieces,
                                 f"LaserLap: Failed to create overlay '{ov_name}': {e}\n"
                             )
 
-            cursor_x += panel_block_w + SPACING
-            row_height = max(row_height, panel_block_h)
+            cursor_x += plate_w + SPACING
+            row_height = max(row_height, plate_h)
 
         # End of one layer block
         cursor_x = 0.0
@@ -2630,64 +3061,16 @@ def _create_output_objects(parent_obj, output_shapes, label_wires, peg_pieces,
                 label_obj = doc.addObject("Part::Feature", f"LL_{label_text}")
                 label_obj.Label = f"LL_{label_text}"
                 label_obj.Shape = compound
+                label_obj.addProperty(
+                    "App::PropertyString", "SourcePieceLabel", "LaserLap",
+                    "Owning cut-piece label for this overlay"
+                ).SourcePieceLabel = str(base)
+                label_obj.addProperty(
+                    "App::PropertyString", "SourceFeatureName", "LaserLap",
+                    "Owning LaserLap feature object name"
+                ).SourceFeatureName = str(getattr(parent_obj, "Name", "") or "")
                 _attach_to_layout_group(label_obj)
         except Exception as e:
             FreeCAD.Console.PrintWarning(
                 f"LaserLap: Failed to create label '{label_text}': {e}\n"
             )
-
-    # Place peg pieces after the layer grids
-    cursor_y -= SPACING * 2
-    cursor_x = 0.0
-
-    if generate_all_pegs:
-        # Emit every individual peg shape
-        for idx, peg in enumerate(peg_pieces):
-            try:
-                if peg.face:
-                    pf = peg.face.copy()
-                    pbb = pf.BoundBox
-                    # Wrap to next row if needed
-                    if cursor_x > 0 and cursor_x + pbb.XLength > MAX_ROW_WIDTH:
-                        cursor_x = 0.0
-                        cursor_y -= row_height + SPACING
-                        row_height = 0.0
-                    dx = cursor_x - pbb.XMin
-                    dy = cursor_y - pbb.YMin - pbb.YLength
-                    pf.translate(FreeCAD.Vector(dx, dy, 0))
-                    peg_name = f"{peg.label}_{idx + 1}"
-                    peg_obj = doc.addObject("Part::Feature", f"LL_{peg_name}")
-                    peg_obj.Label = f"LL_{peg_name}"
-                    peg_obj.Shape = pf
-                    _attach_to_layout_group(peg_obj)
-                    cursor_x += pbb.XLength + SPACING
-                    row_height = max(row_height, pbb.YLength)
-            except Exception as e:
-                FreeCAD.Console.PrintWarning(
-                    f"LaserLap: Failed to create peg '{peg.label}_{idx}': {e}\n"
-                )
-    else:
-        # Group pegs by label and emit one instance with count
-        peg_groups = {}
-        for peg in peg_pieces:
-            if peg.label not in peg_groups:
-                peg_groups[peg.label] = {"count": 0, "face": peg.face}
-            peg_groups[peg.label]["count"] += 1
-
-        for peg_label, info in peg_groups.items():
-            try:
-                if info["face"]:
-                    pf = info["face"].copy()
-                    pbb = pf.BoundBox
-                    dx = cursor_x - pbb.XMin
-                    dy = cursor_y - pbb.YMin - pbb.YLength
-                    pf.translate(FreeCAD.Vector(dx, dy, 0))
-                    peg_obj = doc.addObject("Part::Feature", f"LL_{peg_label}_x{info['count']}")
-                    peg_obj.Label = f"LL_{peg_label}_x{info['count']}"
-                    peg_obj.Shape = pf
-                    _attach_to_layout_group(peg_obj)
-                    cursor_x += pbb.XLength + SPACING
-            except Exception as e:
-                FreeCAD.Console.PrintWarning(
-                    f"LaserLap: Failed to create peg '{peg_label}': {e}\n"
-                )

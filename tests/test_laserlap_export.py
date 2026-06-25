@@ -6,11 +6,14 @@ test_laserlap_export.py — Tests for the export module.
 import FreeCAD
 import Part
 import pytest
+import laserlap_export
 
 from laserlap_export import (
     _shape_to_svg,
     _extract_piece_map_records,
+    _extract_layer_plate_records,
     _build_piece_map_svg,
+    _build_nested_export_svg,
     _is_engrave_overlay_label,
     _overlay_base_piece_label,
     _pack_into_plates,
@@ -179,6 +182,55 @@ class TestPlacementMapExport:
         assert ">1</text>" in svg
         assert ">2</text>" in svg
 
+    def test_build_piece_map_svg_uses_non_overlapping_assembly_legend(self, monkeypatch):
+        records = [
+            {
+                "number": 1,
+                "panel": "BodyFront",
+                "layer": 0,
+                "offset_x": 0.0,
+                "offset_y": 0.0,
+                "width": 100.0,
+                "height": 50.0,
+                "piece_label": "BodyFront-L1-A",
+            },
+            {
+                "number": 2,
+                "panel": "BodyBack",
+                "layer": 0,
+                "offset_x": 110.0,
+                "offset_y": 0.0,
+                "width": 100.0,
+                "height": 50.0,
+                "piece_label": "BodyBack-L1-A",
+            },
+        ]
+
+        def _fake_bounds(_panel_names):
+            return [
+                {
+                    "label": "BodyFront",
+                    "xmin": 0.0, "xmax": 400.0,
+                    "ymin": 0.0, "ymax": 200.0,
+                    "zmin": 0.0, "zmax": 6.0,
+                },
+                {
+                    "label": "BodyBack",
+                    "xmin": 0.0, "xmax": 400.0,
+                    "ymin": 0.0, "ymax": 200.0,
+                    "zmin": 8.0, "zmax": 14.0,
+                },
+            ]
+
+        monkeypatch.setattr(laserlap_export, "_extract_source_panel_bounds", _fake_bounds)
+
+        svg = _build_piece_map_svg(records)
+
+        assert svg is not None
+        assert 'id="assembly-legend"' in svg
+        assert svg.count(">BodyFront</text>") == 1
+        assert svg.count(">BodyBack</text>") == 1
+
 
 class TestLayerPlateHelpers:
     """Tests for layer-plate export helpers."""
@@ -188,11 +240,15 @@ class TestLayerPlateHelpers:
         assert _is_engrave_overlay_label("LL_Panel-L1-A_Guide")
         assert _is_engrave_overlay_label("LL_Panel-L1-A_Label_2")
         assert _is_engrave_overlay_label("LL_Panel-L1-A_Guide_12")
+        assert _is_engrave_overlay_label("LL_Panel-L1-A_Label001")
+        assert _is_engrave_overlay_label("LL_Panel-L1-A_Guide12")
         assert not _is_engrave_overlay_label("LL_Panel-L1-A")
 
     def test_overlay_base_piece_label_handles_duplicate_suffix(self):
         assert _overlay_base_piece_label("LL_Panel-L2-A_Guide_2") == "Panel-L2-A"
         assert _overlay_base_piece_label("LL_Panel-L1-B_Label") == "Panel-L1-B"
+        assert _overlay_base_piece_label("LL_Panel-L1-B_Label001") == "Panel-L1-B"
+        assert _overlay_base_piece_label("LL_Panel-L3-C_Guide12") == "Panel-L3-C"
 
     def test_pack_into_plates_wraps_to_multiple_plates(self):
         records = [
@@ -204,3 +260,124 @@ class TestLayerPlateHelpers:
         plates = _pack_into_plates(records, usable_w=100.0, usable_h=100.0, gap=2.0)
         assert len(plates) == 3
         assert all(len(p["placements"]) == 1 for p in plates)
+
+    def test_pack_into_plates_per_panel_mode_keeps_panels_separate(self):
+        records = [
+            {"width": 80.0, "height": 40.0, "panel": "BodyFront"},
+            {"width": 80.0, "height": 40.0, "panel": "BodyBack"},
+        ]
+
+        plates = _pack_into_plates(
+            records,
+            usable_w=200.0,
+            usable_h=100.0,
+            gap=2.0,
+            nesting_aggressiveness=0.0,
+        )
+
+        assert len(plates) == 2
+        assert all(len(p["placements"]) == 1 for p in plates)
+
+    def test_pack_into_plates_aggressive_mode_can_mix_panels(self):
+        records = [
+            {"width": 80.0, "height": 40.0, "panel": "BodyFront"},
+            {"width": 80.0, "height": 40.0, "panel": "BodyBack"},
+        ]
+
+        plates = _pack_into_plates(
+            records,
+            usable_w=200.0,
+            usable_h=100.0,
+            gap=2.0,
+            nesting_aggressiveness=1.0,
+        )
+
+        assert len(plates) == 1
+        assert len(plates[0]["placements"]) == 2
+
+    def test_extract_layer_plate_records_prefers_overlay_source_piece_label(self):
+        class Obj:
+            def __init__(self, label, shape, **kwargs):
+                self.Label = label
+                self.Shape = shape
+                self.__dict__.update(kwargs)
+
+        cut = Obj(
+            "LL_Panel-L1-A001",
+            Part.makePlane(40.0, 20.0),
+            SourcePieceLabel="Panel-L1-A001",
+            SourceLayerIndex=0,
+        )
+        engrave = Obj(
+            "LL_Panel-L1-A_Label001",
+            Part.makePlane(4.0, 2.0),
+            SourcePieceLabel="Panel-L1-A001",
+        )
+
+        records = _extract_layer_plate_records([cut], [engrave])
+
+        assert len(records) == 1
+        assert records[0]["piece_label"] == "Panel-L1-A001"
+        assert len(records[0]["overlays"]) == 1
+
+    def test_extract_layer_plate_records_includes_pegs_and_excludes_layout_artifacts(self):
+        class Obj:
+            def __init__(self, label, shape, **kwargs):
+                self.Label = label
+                self.Shape = shape
+                self.__dict__.update(kwargs)
+
+        cut_piece = Obj(
+            "LL_BodyFront-L1-A",
+            Part.makePlane(50.0, 30.0),
+            SourcePieceLabel="BodyFront-L1-A",
+            SourcePanelLabel="BodyFront",
+            SourceLayerIndex=0,
+        )
+        peg_piece = Obj("LL_Peg_3x5.75mm_1", Part.makePlane(3.0, 5.0))
+        layout_artifact = Obj("LL_OutputLayout001", Part.makePlane(10.0, 10.0))
+
+        records = _extract_layer_plate_records(
+            [cut_piece, peg_piece, layout_artifact],
+            [],
+        )
+
+        assert len(records) == 2
+        by_label = {r["piece_label"]: r for r in records}
+        assert "BodyFront-L1-A" in by_label
+        assert "Peg_3x5.75mm_1" in by_label
+        assert by_label["Peg_3x5.75mm_1"]["panel"] == "__Pegs__"
+
+    def test_build_nested_export_svg_outputs_plate_layout(self):
+        class Obj:
+            def __init__(self, label, shape, **kwargs):
+                self.Label = label
+                self.Shape = shape
+                self.__dict__.update(kwargs)
+
+        cut_piece = Obj(
+            "LL_BodyFront-L1-A",
+            Part.makePlane(50.0, 30.0),
+            SourcePieceLabel="BodyFront-L1-A",
+            SourcePanelLabel="BodyFront",
+            SourceLayerIndex=0,
+        )
+
+        settings = {
+            "envelope_w": 300.0,
+            "envelope_h": 250.0,
+            "margin": 5.0,
+            "piece_gap": 2.0,
+            "nesting_aggressiveness": 1.0,
+        }
+        svg = _build_nested_export_svg(
+            [cut_piece],
+            [],
+            cut_color="#FF0000",
+            engrave_color="#0000FF",
+            settings=settings,
+        )
+
+        assert svg is not None
+        assert 'id="nested-plates-meta"' in svg
+        assert "Layer L1 - Plate 1" in svg

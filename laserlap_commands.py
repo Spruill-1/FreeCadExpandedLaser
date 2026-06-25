@@ -21,12 +21,156 @@ import Part
 
 
 ICON_DIR = os.path.join(os.path.dirname(__file__), "Resources", "icons")
-_ENGRAVE_OVERLAY_SUFFIX_RE = re.compile(r"_(Label|Guide)(?:_\d+)?$", re.IGNORECASE)
+_ENGRAVE_OVERLAY_SUFFIX_RE = re.compile(r"_(Label|Guide)(?:_?\d+)?$", re.IGNORECASE)
 _ICON_CREATE = os.path.join(ICON_DIR, "LaserLapCreate.svg")
 _ICON_EDIT_SPLITS = os.path.join(ICON_DIR, "LaserLapEditSplits.svg")
 _ICON_PREVIEW = os.path.join(ICON_DIR, "LaserLapPreview.svg")
 _ICON_EXPORT_DXF = os.path.join(ICON_DIR, "LaserLapExportDXF.svg")
 _ICON_EXPORT_SVG = os.path.join(ICON_DIR, "LaserLapExportSVG.svg")
+
+
+def _debug_log_candidate_paths():
+    """Return candidate log paths, most preferred first."""
+    candidates = []
+
+    try:
+        base_dir = str(FreeCAD.getUserAppDataDir() or "").strip()
+    except Exception:
+        base_dir = ""
+    if base_dir:
+        candidates.append(os.path.join(base_dir, "LaserLap", "logs", "laserlap_debug.log"))
+
+    candidates.append(
+        os.path.join(os.path.dirname(__file__), "logs", "laserlap_debug.log")
+    )
+
+    try:
+        import tempfile
+        candidates.append(
+            os.path.join(tempfile.gettempdir(), "LaserLap", "logs", "laserlap_debug.log")
+        )
+    except Exception:
+        pass
+
+    # Preserve order while de-duplicating.
+    seen = set()
+    ordered = []
+    for path in candidates:
+        norm = os.path.normcase(os.path.normpath(path))
+        if norm in seen:
+            continue
+        seen.add(norm)
+        ordered.append(path)
+    return ordered
+
+
+def _append_debug_log(context, traceback_text):
+    """Append one exception record to the persistent LaserLap debug log."""
+    from datetime import datetime
+
+    for log_path in _debug_log_candidate_paths():
+        try:
+            os.makedirs(os.path.dirname(log_path), exist_ok=True)
+            with open(log_path, "a", encoding="utf-8") as handle:
+                handle.write(f"[{datetime.now().isoformat(timespec='seconds')}] {context}\n")
+                handle.write((traceback_text or "").rstrip())
+                handle.write("\n\n")
+            return log_path
+        except Exception:
+            continue
+    return None
+
+
+def _report_exception_with_traceback(context):
+    """Print traceback to console and persist it to disk for later sharing."""
+    import traceback
+
+    trace = traceback.format_exc()
+    log_path = _append_debug_log(context, trace)
+    FreeCAD.Console.PrintError(f"LaserLap: {context}.\n{trace}\n")
+    if log_path:
+        FreeCAD.Console.PrintError(
+            f"LaserLap: Debug log written to {log_path}\n"
+        )
+    else:
+        FreeCAD.Console.PrintError(
+            "LaserLap: Failed to write debug log to disk.\n"
+        )
+
+
+class _BusyDialog:
+    """Modeless indeterminate progress dialog for long UI-thread operations."""
+
+    def __init__(self, message):
+        self._message = str(message or "LaserLap: Working...")
+        self._dialog = None
+
+    def __enter__(self):
+        if not bool(getattr(FreeCAD, "GuiUp", False)):
+            return self
+        try:
+            from PySide import QtWidgets, QtCore
+            # If a LaserLap phase-progress dialog is already visible, avoid
+            # stacking an additional indeterminate dialog on top.
+            app = QtWidgets.QApplication.instance()
+            if app is not None:
+                for widget in list(app.topLevelWidgets() or []):
+                    if not isinstance(widget, QtWidgets.QProgressDialog):
+                        continue
+                    if not bool(widget.isVisible()):
+                        continue
+                    try:
+                        label_text = str(widget.labelText() or "")
+                    except Exception:
+                        label_text = ""
+                    if "LaserLap:" in label_text:
+                        return self
+            parent = FreeCADGui.getMainWindow()
+            dialog = QtWidgets.QProgressDialog(
+                self._message,
+                "",
+                0,
+                0,
+                parent,
+            )
+            dialog.setWindowModality(QtCore.Qt.NonModal)
+            dialog.setMinimumDuration(0)
+            dialog.setCancelButton(None)
+            dialog.setAutoClose(False)
+            dialog.setAutoReset(False)
+            dialog.setValue(0)
+            dialog.show()
+            self._dialog = dialog
+            try:
+                FreeCADGui.updateGui()
+            except Exception:
+                pass
+            if app is not None:
+                app.processEvents()
+        except Exception:
+            self._dialog = None
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if self._dialog is not None:
+            try:
+                self._dialog.close()
+            except Exception:
+                pass
+            self._dialog = None
+        if bool(getattr(FreeCAD, "GuiUp", False)):
+            try:
+                FreeCADGui.updateGui()
+            except Exception:
+                pass
+            try:
+                from PySide import QtWidgets, QtCore
+                app = QtWidgets.QApplication.instance()
+                if app is not None:
+                    app.processEvents()
+            except Exception:
+                pass
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -80,9 +224,22 @@ class LaserLap_Create:
         # Create the feature
         from laserlap_feature import makeLaserLap
 
-        FreeCAD.ActiveDocument.openTransaction("Create LaserLap")
-        obj = makeLaserLap(sources)
-        FreeCAD.ActiveDocument.commitTransaction()
+        doc = FreeCAD.ActiveDocument
+        opened_tx = False
+        try:
+            doc.openTransaction("Create LaserLap")
+            opened_tx = True
+            obj = makeLaserLap(sources)
+            doc.commitTransaction()
+            opened_tx = False
+        except Exception:
+            if doc and opened_tx:
+                try:
+                    doc.abortTransaction()
+                except Exception:
+                    pass
+            _report_exception_with_traceback("Create feature failed")
+            return
 
         if obj:
             FreeCAD.Console.PrintMessage(
@@ -167,14 +324,11 @@ class LaserLap_Preview:
             )
             return
 
-        selected_panel_labels = _selected_source_panel_labels(feature_obj)
+        # Always build the full assembly preview. Implicitly filtering by the
+        # current tree selection can look like missing geometry.
+        selected_panel_labels = None
 
         preview_full_solids = bool(getattr(feature_obj, "PreviewFullSolids", True))
-        if selected_panel_labels:
-            FreeCAD.Console.PrintMessage(
-                "LaserLap: Previewing selected source panels only "
-                f"({len(selected_panel_labels)} panel(s))\n"
-            )
         if not preview_full_solids:
             FreeCAD.Console.PrintWarning(
                 "LaserLap: Face-only preview is disabled to avoid zero-depth artifacts; "
@@ -184,23 +338,24 @@ class LaserLap_Preview:
 
         placed_count = 0
         try:
-            doc.openTransaction("LaserLap Assembly Preview")
-            placed_count = rebuild_assembly_preview_from_feature(
-                doc,
-                feature_obj,
-                build_solids=preview_full_solids,
-                selected_panel_labels=selected_panel_labels,
-                offset_from_sources=True,
-                hide_flat_layout=True,
-            )
-            doc.recompute()
-            doc.commitTransaction()
-        except Exception as e:
+            with _BusyDialog("LaserLap: Building assembly preview..."):
+                doc.openTransaction("LaserLap Assembly Preview")
+                placed_count = rebuild_assembly_preview_from_feature(
+                    doc,
+                    feature_obj,
+                    build_solids=preview_full_solids,
+                    selected_panel_labels=selected_panel_labels,
+                    offset_from_sources=True,
+                    hide_flat_layout=True,
+                )
+                doc.recompute()
+                doc.commitTransaction()
+        except Exception:
             try:
                 doc.abortTransaction()
             except Exception:
                 pass
-            FreeCAD.Console.PrintError(f"LaserLap: Assembly preview failed: {e}\n")
+            _report_exception_with_traceback("Assembly preview failed")
             return
 
         if placed_count <= 0:
@@ -235,11 +390,28 @@ def _find_laserlap_feature(doc):
 
 def _collect_preview_piece_objects(doc, feature_obj=None):
     """Collect cut-piece outputs for preview, preferring current layout group."""
+    candidate_objects = []
+    seen_candidate_names = set()
+
+    def _add_candidate(obj):
+        if obj is None:
+            return
+        name = str(getattr(obj, "Name", "") or "")
+        key = name or str(id(obj))
+        if key in seen_candidate_names:
+            return
+        seen_candidate_names.add(key)
+        candidate_objects.append(obj)
+
+    # Prefer grouped output objects when available, but also include
+    # document-wide LL_* objects so preview remains complete if group
+    # membership is partial/stale.
     layout_group = _find_output_layout_group(doc)
     if layout_group is not None and hasattr(layout_group, "Group"):
-        candidate_objects = list(getattr(layout_group, "Group", []) or [])
-    else:
-        candidate_objects = list(getattr(doc, "Objects", []) or [])
+        for obj in list(getattr(layout_group, "Group", []) or []):
+            _add_candidate(obj)
+    for obj in list(getattr(doc, "Objects", []) or []):
+        _add_candidate(obj)
 
     base_pieces = []
     owner_name = str(getattr(feature_obj, "Name", "") or "")
@@ -289,12 +461,32 @@ def _collect_preview_piece_objects(doc, feature_obj=None):
         if not source_body_name:
             source_body_name = str(getattr(obj, "SourcePanelLabel", "") or "")
         piece_owner = str(getattr(obj, "SourceFeatureName", "") or "")
+        try:
+            src_off_x = round(float(getattr(obj, "SourceOffsetX", 0.0) or 0.0), 4)
+        except Exception:
+            src_off_x = 0.0
+        try:
+            src_off_y = round(float(getattr(obj, "SourceOffsetY", 0.0) or 0.0), 4)
+        except Exception:
+            src_off_y = 0.0
+        try:
+            src_w = round(float(getattr(obj, "SourcePieceWidth", 0.0) or 0.0), 4)
+        except Exception:
+            src_w = 0.0
+        try:
+            src_h = round(float(getattr(obj, "SourcePieceHeight", 0.0) or 0.0), 4)
+        except Exception:
+            src_h = 0.0
         key = (
             piece_owner,
             source_body_name,
             int(getattr(obj, "SourceLayerIndex", 0)),
             str(getattr(obj, "SourcePieceLabel", getattr(obj, "Label", "")) or ""),
             str(getattr(obj, "SourcePieceLetter", "") or ""),
+            src_off_x,
+            src_off_y,
+            src_w,
+            src_h,
         )
         try:
             piece_number = int(getattr(obj, "PieceNumber", 0))
@@ -324,9 +516,11 @@ def _find_output_layout_group(doc):
     if direct is not None:
         return direct
     for obj in getattr(doc, "Objects", []):
-        if str(getattr(obj, "Label", "") or "") != "LL_OutputLayout":
+        if not hasattr(obj, "Group"):
             continue
-        if hasattr(obj, "Group"):
+        name = str(getattr(obj, "Name", "") or "")
+        label = str(getattr(obj, "Label", "") or "")
+        if name.startswith("LL_OutputLayout") or label.startswith("LL_OutputLayout"):
             return obj
     return None
 
@@ -411,7 +605,9 @@ def _set_flat_layout_visibility(doc, visible):
     # Legacy fallback for older docs where LL_* objects are not grouped.
     for obj in getattr(doc, "Objects", []):
         label = str(getattr(obj, "Label", "") or "")
-        if not label.startswith("LL_") or label == "LL_AssemblyPreview":
+        name = str(getattr(obj, "Name", "") or "")
+        is_preview_root = label.startswith("LL_AssemblyPreview") or name.startswith("LL_AssemblyPreview")
+        if not label.startswith("LL_") or is_preview_root:
             continue
         if not hasattr(obj, "ViewObject"):
             continue
@@ -757,27 +953,64 @@ def _rebuild_assembly_preview_tree(doc, feature_obj, cut_objects, build_solids=T
     panels, warnings = extract_panels(source_objects, material_thickness)
     for w in warnings:
         FreeCAD.Console.PrintWarning(f"LaserLap: {w}\n")
-    panel_map = {p.label: p for p in panels}
-    if not panel_map:
+    if not panels:
         raise RuntimeError("No valid source panels available for assembly placement")
+    label_counts = {}
+    for panel in panels:
+        key = str(getattr(panel, "label", "") or "")
+        label_counts[key] = int(label_counts.get(key, 0)) + 1
+
+    def _panel_key(panel):
+        body = getattr(panel, "body", None)
+        body_name = str(getattr(body, "Name", "") or "")
+        return body_name or str(getattr(panel, "label", "") or "")
+
+    panel_map_by_key = {}
+    panel_map_by_label = {}
+    panel_display_by_key = {}
+    for panel in panels:
+        key = _panel_key(panel)
+        label = str(getattr(panel, "label", "") or "")
+        panel_map_by_key[key] = panel
+        if label not in panel_map_by_label:
+            panel_map_by_label[label] = panel
+
+        body = getattr(panel, "body", None)
+        display = str(getattr(body, "Label", "") or label)
+        if int(label_counts.get(label, 0)) > 1:
+            body_name = str(getattr(body, "Name", "") or "")
+            if body_name:
+                display = f"{display} [{body_name}]"
+        panel_display_by_key[key] = display
+
     assembly_center = _compute_assembly_center(source_objects)
     preview_layer_gap = 0.02  # tiny visual gap to avoid z-fighting on touching layers
     panel_stack_cache = {
-        label: _panel_stack_vectors(
+        _panel_key(panel): _panel_stack_vectors(
             panel,
             assembly_center,
             material_thickness,
             preview_layer_gap=preview_layer_gap,
         )
-        for label, panel in panel_map.items()
+        for panel in panels
     }
     nominal_brep_map = _load_preview_nominal_brep_map(feature_obj)
 
-    existing_root = doc.getObject("LL_AssemblyPreview")
-    if existing_root is not None:
-        _remove_object_tree(doc, existing_root)
+    existing_roots = []
+    for obj in list(getattr(doc, "Objects", []) or []):
+        if not hasattr(obj, "Group"):
+            continue
+        name = str(getattr(obj, "Name", "") or "")
+        label = str(getattr(obj, "Label", "") or "")
+        if name.startswith("LL_AssemblyPreview") or label.startswith("LL_AssemblyPreview"):
+            existing_roots.append(obj)
+    for old_root in existing_roots:
+        _remove_object_tree(doc, old_root)
 
-    root = doc.addObject("App::DocumentObjectGroup", "LL_AssemblyPreview")
+    root = doc.addObject(
+        "App::DocumentObjectGroup",
+        _unique_object_name(doc, "LL_AssemblyPreview"),
+    )
     root.Label = "LL_AssemblyPreview"
 
     missing_layout_shift = False
@@ -791,6 +1024,7 @@ def _rebuild_assembly_preview_tree(doc, feature_obj, cut_objects, build_solids=T
     ordered = sorted(
         cut_objects,
         key=lambda o: (
+            str(getattr(o, "SourceBodyName", "") or ""),
             str(getattr(o, "SourcePanelLabel", "") or ""),
             int(getattr(o, "SourceLayerIndex", 0)),
             int(getattr(o, "PieceNumber", 0)),
@@ -799,11 +1033,26 @@ def _rebuild_assembly_preview_tree(doc, feature_obj, cut_objects, build_solids=T
     )
 
     for src_piece in ordered:
-        panel_label = str(getattr(src_piece, "SourcePanelLabel", "") or "")
-        panel = panel_map.get(panel_label)
+        source_panel_label = str(getattr(src_piece, "SourcePanelLabel", "") or "")
+        source_body_name = str(getattr(src_piece, "SourceBodyName", "") or "")
+        panel = None
+        panel_key = ""
+        if source_body_name:
+            panel = panel_map_by_key.get(source_body_name)
+            if panel is not None:
+                panel_key = source_body_name
+        if panel is None and source_panel_label:
+            panel = panel_map_by_label.get(source_panel_label)
+            if panel is not None:
+                panel_key = _panel_key(panel)
         if panel is None:
             skipped += 1
             continue
+        panel_group_label = str(
+            panel_display_by_key.get(panel_key, source_panel_label or getattr(panel, "label", ""))
+            or source_panel_label
+            or getattr(panel, "label", "")
+        )
 
         piece_label = str(
             getattr(src_piece, "SourcePieceLabel", getattr(src_piece, "Label", ""))
@@ -844,7 +1093,7 @@ def _rebuild_assembly_preview_tree(doc, feature_obj, cut_objects, build_solids=T
         shape_3d.transformShape(panel.placement_3d.toMatrix())
 
         interior_dir, exterior_origin, layer_step = panel_stack_cache.get(
-            panel_label,
+            panel_key,
             (FreeCAD.Vector(0, 0, 1), FreeCAD.Vector(0, 0, 0), material_thickness),
         )
         layer_shift = exterior_origin + (interior_dir * (float(layer_idx) * layer_step))
@@ -861,23 +1110,23 @@ def _rebuild_assembly_preview_tree(doc, feature_obj, cut_objects, build_solids=T
                 retry_vec = interior_dir * max(0.05, material_thickness)
                 shape_3d = _extrude_shape_to_solid(shape_3d, retry_vec)
 
-        if panel_label not in panel_groups:
+        if panel_key not in panel_groups:
             panel_group = doc.addObject(
                 "App::DocumentObjectGroup",
-                _unique_object_name(doc, f"LLA_Panel_{panel_label}"),
+                _unique_object_name(doc, f"LLA_Panel_{panel_key}"),
             )
-            panel_group.Label = panel_label
+            panel_group.Label = panel_group_label
             root.addObject(panel_group)
-            panel_groups[panel_label] = panel_group
+            panel_groups[panel_key] = panel_group
 
-        layer_key = (panel_label, layer_idx)
+        layer_key = (panel_key, layer_idx)
         if layer_key not in layer_groups:
             layer_group = doc.addObject(
                 "App::DocumentObjectGroup",
-                _unique_object_name(doc, f"{panel_groups[panel_label].Name}_L{layer_idx + 1}"),
+                _unique_object_name(doc, f"{panel_groups[panel_key].Name}_L{layer_idx + 1}"),
             )
             layer_group.Label = f"L{layer_idx + 1}"
-            panel_groups[panel_label].addObject(layer_group)
+            panel_groups[panel_key].addObject(layer_group)
             layer_groups[layer_key] = layer_group
 
         try:
@@ -887,7 +1136,8 @@ def _rebuild_assembly_preview_tree(doc, feature_obj, cut_objects, build_solids=T
 
         _accumulate_bounds(preview_bounds, shape_3d.BoundBox)
         preview_entries.append({
-            "panel_label": panel_label,
+            "panel_key": panel_key,
+            "panel_label": panel_group_label,
             "layer_idx": layer_idx,
             "piece_label": piece_label,
             "piece_number": piece_number,
@@ -903,28 +1153,29 @@ def _rebuild_assembly_preview_tree(doc, feature_obj, cut_objects, build_solids=T
     apply_preview_shift = preview_shift.Length > 1e-9
 
     for entry in preview_entries:
+        panel_key = entry["panel_key"]
         panel_label = entry["panel_label"]
         layer_idx = int(entry["layer_idx"])
         piece_label = entry["piece_label"]
         piece_number = int(entry["piece_number"])
 
-        if panel_label not in panel_groups:
+        if panel_key not in panel_groups:
             panel_group = doc.addObject(
                 "App::DocumentObjectGroup",
-                _unique_object_name(doc, f"LLA_Panel_{panel_label}"),
+                _unique_object_name(doc, f"LLA_Panel_{panel_key}"),
             )
             panel_group.Label = panel_label
             root.addObject(panel_group)
-            panel_groups[panel_label] = panel_group
+            panel_groups[panel_key] = panel_group
 
-        layer_key = (panel_label, layer_idx)
+        layer_key = (panel_key, layer_idx)
         if layer_key not in layer_groups:
             layer_group = doc.addObject(
                 "App::DocumentObjectGroup",
-                _unique_object_name(doc, f"{panel_groups[panel_label].Name}_L{layer_idx + 1}"),
+                _unique_object_name(doc, f"{panel_groups[panel_key].Name}_L{layer_idx + 1}"),
             )
             layer_group.Label = f"L{layer_idx + 1}"
-            panel_groups[panel_label].addObject(layer_group)
+            panel_groups[panel_key].addObject(layer_group)
             layer_groups[layer_key] = layer_group
 
         shape_for_doc = entry["shape"].copy()
@@ -1015,13 +1266,14 @@ class LaserLap_ExportDXF:
             filename += ".dxf"
 
         try:
-            _export_dxf(filename, cut_objects, engrave_objects)
+            with _BusyDialog("LaserLap: Exporting DXF..."):
+                _export_dxf(filename, cut_objects, engrave_objects)
             FreeCAD.Console.PrintMessage(
                 f"LaserLap: Exported {len(cut_objects)} cut pieces + "
                 f"{len(engrave_objects)} labels to {filename}\n"
             )
-        except Exception as e:
-            FreeCAD.Console.PrintError(f"LaserLap: DXF export failed: {e}\n")
+        except Exception:
+            _report_exception_with_traceback("DXF export failed")
 
 
 # ---------------------------------------------------------------------------
@@ -1089,20 +1341,21 @@ class LaserLap_ExportSVG:
                 break
 
         try:
-            _export_svg(
-                filename,
-                cut_objects,
-                engrave_objects,
-                cut_color,
-                engrave_color,
-                export_layer_plates=export_options["export_layer_plates"],
-            )
+            with _BusyDialog("LaserLap: Exporting SVG..."):
+                _export_svg(
+                    filename,
+                    cut_objects,
+                    engrave_objects,
+                    cut_color,
+                    engrave_color,
+                    export_layer_plates=export_options["export_layer_plates"],
+                )
             FreeCAD.Console.PrintMessage(
                 f"LaserLap: Exported {len(cut_objects)} cut pieces + "
                 f"{len(engrave_objects)} labels to {filename}\n"
             )
-        except Exception as e:
-            FreeCAD.Console.PrintError(f"LaserLap: SVG export failed: {e}\n")
+        except Exception:
+            _report_exception_with_traceback("SVG export failed")
 
 
 # ---------------------------------------------------------------------------
@@ -1143,7 +1396,8 @@ def _prompt_svg_export_options(doc):
         None,
         "LaserLap SVG Output",
         (
-            "Export per-layer nested plate SVGs as companion files?\n"
+            "Main SVG will be exported as nested plates.\n"
+            "Also export per-layer nested plate SVG companion files?\n"
             "This writes files like *_L1_plate1.svg next to the main SVG."
         ),
         QtWidgets.QMessageBox.Yes
@@ -1546,6 +1800,28 @@ class LaserLapTaskPanel:
         gap_layout.addWidget(self.gap_spin)
         layout.addLayout(gap_layout)
 
+        nesting_layout = QtWidgets.QHBoxLayout()
+        nesting_layout.addWidget(QtWidgets.QLabel("Nesting Aggressiveness (%):"))
+        self.nesting_aggressiveness_spin = QtWidgets.QDoubleSpinBox()
+        self.nesting_aggressiveness_spin.setRange(0.0, 100.0)
+        self.nesting_aggressiveness_spin.setSingleStep(5.0)
+        self.nesting_aggressiveness_spin.setDecimals(0)
+        self.nesting_aggressiveness_spin.setSuffix(" %")
+        self.nesting_aggressiveness_spin.setValue(
+            100.0 if not feature_obj else (
+                max(0.0, min(1.0, float(getattr(feature_obj, "NestingAggressiveness", 1.0))))
+                * 100.0
+            )
+        )
+        self.nesting_aggressiveness_spin.setToolTip(
+            "Controls panel mixing while nesting output pieces.\n"
+            "0%: one panel at a time (easiest to review, least aggressive).\n"
+            "50%: balanced mixing.\n"
+            "100%: aggressively mix panels for best material usage."
+        )
+        nesting_layout.addWidget(self.nesting_aggressiveness_spin)
+        layout.addLayout(nesting_layout)
+
         # Split density / aggressiveness
         density_layout = QtWidgets.QHBoxLayout()
         density_layout.addWidget(QtWidgets.QLabel("Split Density:"))
@@ -1743,6 +2019,9 @@ class LaserLapTaskPanel:
 
         self.preview_button = QtWidgets.QPushButton("Update Preview")
         self.preview_button.setEnabled(bool(feature_obj))
+        self.preview_button.setAutoDefault(False)
+        self.preview_button.setDefault(False)
+        self.preview_button.setFocusPolicy(QtCore.Qt.NoFocus)
         self.preview_button.setToolTip(
             "Apply current values and recompute to preview output.\n"
             "Use OK to commit; Cancel will revert previewed changes."
@@ -1783,6 +2062,10 @@ class LaserLapTaskPanel:
             "KerfWidth": float(self.obj.KerfWidth),
             "PegKerfWidth": float(getattr(self.obj, "PegKerfWidth", 0.0)),
             "PieceGap": float(getattr(self.obj, "PieceGap", 2.0)),
+            "NestingAggressiveness": max(
+                0.0,
+                min(1.0, float(getattr(self.obj, "NestingAggressiveness", 1.0))),
+            ),
             "SplitDensity": float(getattr(self.obj, "SplitDensity", 1.15)),
             "MaxPlanningThreads": int(getattr(self.obj, "MaxPlanningThreads", 0)),
             "EngraveLabelMode": (
@@ -1821,6 +2104,9 @@ class LaserLapTaskPanel:
             "KerfWidth": self.kerf_spin.value(),
             "PegKerfWidth": self.peg_kerf_spin.value(),
             "PieceGap": self.gap_spin.value(),
+            "NestingAggressiveness": (
+                max(0.0, min(100.0, self.nesting_aggressiveness_spin.value())) / 100.0
+            ),
             "SplitDensity": self.split_density_spin.value(),
             "MaxPlanningThreads": self.planning_threads_spin.value(),
             "EngraveLabelMode": self.label_mode_combo.currentText(),
@@ -1839,6 +2125,28 @@ class LaserLapTaskPanel:
             "PreventThinTabs": self.prevent_thin_tabs_check.isChecked(),
             "MinTabFeatureWidth": self.min_tab_feature_width_spin.value(),
         }
+
+    @staticmethod
+    def _setting_values_equal(left, right):
+        """Return True when two setting values should be treated as equal."""
+        if isinstance(left, bool) or isinstance(right, bool):
+            return bool(left) == bool(right)
+        if isinstance(left, (int, float)) and isinstance(right, (int, float)):
+            return abs(float(left) - float(right)) <= 1e-6
+        return str(left) == str(right)
+
+    def _settings_equal(self, current_settings, requested_settings):
+        """Return True when current and requested settings are equivalent."""
+        if not isinstance(current_settings, dict) or not isinstance(requested_settings, dict):
+            return False
+        all_keys = set(current_settings.keys()) | set(requested_settings.keys())
+        for key in all_keys:
+            if not self._setting_values_equal(
+                current_settings.get(key),
+                requested_settings.get(key),
+            ):
+                return False
+        return True
 
     def _ensure_optional_properties(self):
         """Backfill newer properties for legacy documents."""
@@ -1904,6 +2212,11 @@ class LaserLapTaskPanel:
                 "App::PropertyBool", "ExportLayerPlates", "Output Layout",
                 "Export per-layer plate SVGs sized to the cutting envelope"
             ).ExportLayerPlates = True
+        if not hasattr(self.obj, "NestingAggressiveness"):
+            self.obj.addProperty(
+                "App::PropertyFloat", "NestingAggressiveness", "Output Layout",
+                "0 = keep panels separate on plates, 1 = aggressively mix panels while nesting"
+            ).NestingAggressiveness = 1.0
         if not hasattr(self.obj, "PreviewFullSolids"):
             self.obj.addProperty(
                 "App::PropertyBool", "PreviewFullSolids", "Preview",
@@ -1929,6 +2242,9 @@ class LaserLapTaskPanel:
         self.obj.KerfWidth = settings["KerfWidth"]
         self.obj.PegKerfWidth = settings["PegKerfWidth"]
         self.obj.PieceGap = settings["PieceGap"]
+        self.obj.NestingAggressiveness = max(
+            0.0, min(1.0, float(settings.get("NestingAggressiveness", 1.0)))
+        )
         self.obj.SplitDensity = settings["SplitDensity"]
         self.obj.MaxPlanningThreads = settings["MaxPlanningThreads"]
         self.obj.EngraveLabelMode = settings["EngraveLabelMode"]
@@ -1954,24 +2270,52 @@ class LaserLapTaskPanel:
 
         try:
             self._ensure_optional_properties()
-            self._apply_settings_to_object(self._collect_form_settings())
+            requested_settings = self._collect_form_settings()
+            if self._settings_equal(
+                self._snapshot_feature_settings(),
+                requested_settings,
+            ):
+                FreeCAD.Console.PrintMessage("LaserLap: Preview already up to date\n")
+                return
+            self._apply_settings_to_object(requested_settings)
             FreeCAD.ActiveDocument.recompute()
             self._preview_applied = True
             FreeCAD.Console.PrintMessage("LaserLap: Preview updated\n")
-        except Exception as e:
-            FreeCAD.Console.PrintError(f"LaserLap: Preview update failed: {e}\n")
+        except Exception:
+            _report_exception_with_traceback("Preview update failed")
 
     def accept(self):
         """Apply settings and recompute."""
         if self.obj:
             doc = FreeCAD.ActiveDocument
-            if doc:
-                doc.openTransaction("Configure LaserLap")
-            self._ensure_optional_properties()
-            self._apply_settings_to_object(self._collect_form_settings())
-            if doc:
-                doc.recompute()
-                doc.commitTransaction()
+            opened_tx = False
+            try:
+                self._ensure_optional_properties()
+                requested_settings = self._collect_form_settings()
+                if self._settings_equal(
+                    self._snapshot_feature_settings(),
+                    requested_settings,
+                ):
+                    FreeCAD.Console.PrintMessage(
+                        "LaserLap: Settings unchanged; skipped recompute\n"
+                    )
+                else:
+                    if doc:
+                        doc.openTransaction("Configure LaserLap")
+                        opened_tx = True
+                    self._apply_settings_to_object(requested_settings)
+                    if doc:
+                        doc.recompute()
+                        doc.commitTransaction()
+                        opened_tx = False
+            except Exception:
+                if doc and opened_tx:
+                    try:
+                        doc.abortTransaction()
+                    except Exception:
+                        pass
+                _report_exception_with_traceback("Apply settings failed")
+                return
             self._preview_applied = False
 
         FreeCADGui.Control.closeDialog()

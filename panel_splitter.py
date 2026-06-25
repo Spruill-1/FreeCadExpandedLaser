@@ -14,6 +14,8 @@ from typing import List, Optional, Tuple
 import FreeCAD
 import Part
 
+_ENABLE_SPLITTER_WIRE_CORE = True
+
 
 # ---------------------------------------------------------------------------
 # Data classes
@@ -449,6 +451,12 @@ def _cut_to_region(face, face_bb, x_lo, x_hi, y_lo, y_hi, pad):
     Returns the trimmed shape, or None if the result is empty.
     """
     V = FreeCAD.Vector
+
+    if _ENABLE_SPLITTER_WIRE_CORE:
+        wire_result = _clip_face_to_rect_wire_core(face, x_lo, x_hi, y_lo, y_hi)
+        if wire_result is not None:
+            return wire_result
+
     result = face
 
     # Cut away the region below y_lo
@@ -500,3 +508,187 @@ def _make_large_rect(x_min, y_min, x_max, y_max, pad):
         V(x_min, y_min, 0),
     ])
     return Part.Face(wire)
+
+
+def _clip_face_to_rect_wire_core(face, x_min, x_max, y_min, y_max):
+    """Clip a simple planar face against an axis-aligned rectangle via wires."""
+    if face is None:
+        return None
+    if x_max <= x_min or y_max <= y_min:
+        return None
+
+    points = _outer_polygon_points_xy(face)
+    if points is None or len(points) < 3:
+        return None
+
+    clipped = _clip_polygon_to_rect(points, x_min, x_max, y_min, y_max)
+    if clipped is None or len(clipped) < 3:
+        return None
+
+    try:
+        wire = Part.makePolygon(clipped + [clipped[0]])
+        clipped_face = Part.Face(wire)
+        if float(getattr(clipped_face, "Area", 0.0) or 0.0) <= 1e-9:
+            return None
+        return clipped_face
+    except Exception:
+        return None
+
+
+def _outer_polygon_points_xy(face):
+    """Return ordered XY vertices for a simple outer wire, else None."""
+    try:
+        outer = face.OuterWire if hasattr(face, "OuterWire") else face.Wires[0]
+    except Exception:
+        return None
+
+    # Conservative guard: only wire-core clip simple single-wire polygon faces.
+    wires = list(getattr(face, "Wires", []) or [])
+    if len(wires) != 1:
+        return None
+
+    # Prefer OCCT-provided ordered vertex sequence.
+    points = []
+    ordered_verts = list(getattr(outer, "OrderedVertexes", []) or [])
+    if ordered_verts:
+        for v in ordered_verts:
+            try:
+                p = v.Point
+                points.append(FreeCAD.Vector(float(p.x), float(p.y), 0.0))
+            except Exception:
+                return None
+    else:
+        for edge in getattr(outer, "Edges", []) or []:
+            try:
+                verts = list(getattr(edge, "Vertexes", []) or [])
+                if len(verts) < 2:
+                    return None
+                p = verts[0].Point
+                points.append(FreeCAD.Vector(float(p.x), float(p.y), 0.0))
+            except Exception:
+                return None
+
+    # Conservative: skip non-linear edges in wire-core clip path.
+    for edge in getattr(outer, "Edges", []) or []:
+        curve = getattr(edge, "Curve", None)
+        curve_type = str(getattr(curve, "__class__", type(curve)).__name__)
+        if curve_type and "Line" not in curve_type:
+            return None
+
+    if len(points) < 3:
+        return None
+    return _dedupe_polygon_points(points)
+
+
+def _dedupe_polygon_points(points, tol=1e-9):
+    """Remove consecutive duplicate points from a polygon point list."""
+    if not points:
+        return []
+    out = [FreeCAD.Vector(points[0])]
+    for p in points[1:]:
+        if out[-1].sub(p).Length <= tol:
+            continue
+        out.append(FreeCAD.Vector(p))
+    if len(out) > 1 and out[0].sub(out[-1]).Length <= tol:
+        out.pop()
+    return out
+
+
+def _clip_polygon_to_rect(points, x_min, x_max, y_min, y_max):
+    """Sutherland-Hodgman clip of polygon points to an axis-aligned rectangle."""
+    if not points or len(points) < 3:
+        return None
+
+    clipped = list(points)
+    clipped = _clip_polygon_boundary(
+        clipped,
+        inside_fn=lambda p: float(p.x) >= float(x_min) - 1e-9,
+        intersect_fn=lambda s, e: _intersect_with_x(s, e, x_min),
+    )
+    clipped = _clip_polygon_boundary(
+        clipped,
+        inside_fn=lambda p: float(p.x) <= float(x_max) + 1e-9,
+        intersect_fn=lambda s, e: _intersect_with_x(s, e, x_max),
+    )
+    clipped = _clip_polygon_boundary(
+        clipped,
+        inside_fn=lambda p: float(p.y) >= float(y_min) - 1e-9,
+        intersect_fn=lambda s, e: _intersect_with_y(s, e, y_min),
+    )
+    clipped = _clip_polygon_boundary(
+        clipped,
+        inside_fn=lambda p: float(p.y) <= float(y_max) + 1e-9,
+        intersect_fn=lambda s, e: _intersect_with_y(s, e, y_max),
+    )
+    if not clipped or len(clipped) < 3:
+        return None
+    return _dedupe_polygon_points(clipped)
+
+
+def _clip_polygon_boundary(points, inside_fn, intersect_fn):
+    """Clip polygon against one half-plane boundary."""
+    if not points:
+        return []
+
+    output = []
+    s = points[-1]
+    s_inside = bool(inside_fn(s))
+    for e in points:
+        e_inside = bool(inside_fn(e))
+        if e_inside:
+            if not s_inside:
+                ip = intersect_fn(s, e)
+                if ip is not None:
+                    output.append(ip)
+            output.append(FreeCAD.Vector(e))
+        elif s_inside:
+            ip = intersect_fn(s, e)
+            if ip is not None:
+                output.append(ip)
+        s = e
+        s_inside = e_inside
+    return output
+
+
+def _intersect_with_x(start, end, x_const):
+    """Intersect segment with vertical line x = x_const."""
+    try:
+        sx = float(start.x)
+        sy = float(start.y)
+        ex = float(end.x)
+        ey = float(end.y)
+        x_const = float(x_const)
+    except Exception:
+        return None
+    dx = ex - sx
+    if abs(dx) <= 1e-12:
+        return None
+    t = (x_const - sx) / dx
+    t = max(0.0, min(1.0, t))
+    return FreeCAD.Vector(
+        sx + dx * t,
+        sy + (ey - sy) * t,
+        0.0,
+    )
+
+
+def _intersect_with_y(start, end, y_const):
+    """Intersect segment with horizontal line y = y_const."""
+    try:
+        sx = float(start.x)
+        sy = float(start.y)
+        ex = float(end.x)
+        ey = float(end.y)
+        y_const = float(y_const)
+    except Exception:
+        return None
+    dy = ey - sy
+    if abs(dy) <= 1e-12:
+        return None
+    t = (y_const - sy) / dy
+    t = max(0.0, min(1.0, t))
+    return FreeCAD.Vector(
+        sx + (ex - sx) * t,
+        sy + dy * t,
+        0.0,
+    )
